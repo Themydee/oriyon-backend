@@ -6,6 +6,35 @@ import { db } from "../index";
 import { users, cohorts, cohortMembers, groups, groupMembers, groupTrainers } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
 import { getClientFrontendUrl } from "../utils/urlHelper";
+import {
+  resolveTargetCohort,
+  findPreviousCohort,
+  findPreviousCohortForUser,
+  acceptsNewMembers,
+  identityHeadersFrom,
+} from "../utils/cohortRules";
+
+// Badge fields for a person's cohort. No cohort names are checked: a "past
+// cohort" is one that no longer takes new people (closed, inactive or ended).
+//   isPastCohort / pastCohortName — use these
+//   isCohort1 — deprecated alias of isPastCohort, kept so older screens work
+//   cohortTag — "{cohort name} Member"
+function pastCohortOf(
+  userCohorts: { id: string; name: string }[],
+  cohortRowById: Map<any, any>,
+): { id: string; name: string } | null {
+  const row = userCohorts.map((c) => cohortRowById.get(c.id)).find((c) => c && !acceptsNewMembers(c));
+  return row ? { id: row.id, name: row.name } : null;
+}
+
+function pastCohortFields(past: { id: string; name: string } | null, cohortName: string | null) {
+  return {
+    isPastCohort: Boolean(past),
+    pastCohortName: past ? past.name : null,
+    isCohort1: Boolean(past),
+    cohortTag: past ? `${past.name} Member` : cohortName ? `${cohortName} Member` : null,
+  };
+}
 
 export const userRouter = Router();
 export const cohortRouter = Router();
@@ -348,6 +377,7 @@ userRouter.get("/", async (req: Request, res: Response) => {
     }
 
     const cohortMap = new Map((allCohorts || []).map((c: any) => [c.id, c.name]));
+    const cohortRowById = new Map((allCohorts || []).map((c: any) => [c.id, c]));
     const groupMap = new Map((allGroups || []).map((g: any) => [g.id, g.name]));
 
     const userCohortMap = new Map<string, { id: string; name: string }[]>();
@@ -368,14 +398,13 @@ userRouter.get("/", async (req: Request, res: Response) => {
       const normalized = normalizeUserRow(u);
       const userCohorts = userCohortMap.get(u.id) || [];
       const primaryCohort = userCohorts[0];
-      const isCohort1 = userCohorts.some((c) => c.name.toLowerCase().includes("cohort 1"));
+      const past = pastCohortOf(userCohorts, cohortRowById);
       const cohortName = primaryCohort ? primaryCohort.name : null;
       return {
         ...normalized,
         cohortId: primaryCohort ? primaryCohort.id : null,
         cohortName,
-        isCohort1,
-        cohortTag: isCohort1 ? "Cohort 1 Member" : cohortName ? `${cohortName} Member` : null,
+        ...pastCohortFields(past, cohortName),
         cohorts: userCohorts,
         groups: userGroupMap.get(u.id) || [],
       };
@@ -553,7 +582,7 @@ userRouter.get("/:id", async (req: Request, res: Response) => {
       name: cohortMap.get(m.cohortId) || "",
     }));
     const primaryCohort = userCohorts[0];
-    const isCohort1 = userCohorts.some((c) => c.name.toLowerCase().includes("cohort 1"));
+    const past = pastCohortOf(userCohorts, new Map((allCohorts || []).map((c: any) => [c.id, c])));
     const cohortName = primaryCohort ? primaryCohort.name : null;
 
     const normalized = normalizeUserRow(user);
@@ -561,8 +590,7 @@ userRouter.get("/:id", async (req: Request, res: Response) => {
       ...normalized,
       cohortId: primaryCohort ? primaryCohort.id : null,
       cohortName,
-      isCohort1,
-      cohortTag: isCohort1 ? "Cohort 1 Member" : cohortName ? `${cohortName} Member` : null,
+      ...pastCohortFields(past, cohortName),
       cohorts: userCohorts,
       cohortMembers: membershipRes,
       groupMembers: groupMembershipRes,
@@ -770,6 +798,42 @@ userRouter.post("/lookup-by-ids", async (req: Request, res: Response) => {
   } catch (err) {
     console.error("POST /users/lookup-by-ids error:", err);
     return res.status(500).json({ error: "Failed to look up users" });
+  }
+});
+
+// POST /users/cohort-eligibility
+// Called by applications-service before approving an application (with the
+// approving admin's identity headers). Answers: which cohort would this
+// approval enrol into, and was this person already in another cohort?
+// Not exposed through the gateway.
+userRouter.post("/cohort-eligibility", async (req: Request, res: Response) => {
+  if (!getCaller(req).isStaff) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  const parsed = z
+    .object({ email: z.string().email(), cohortId: z.string().uuid().nullable().optional() })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+
+  try {
+    const targetCohort = await resolveTargetCohort(parsed.data.cohortId ?? null);
+    const identityHeaders = identityHeadersFrom(req);
+    // requireLms: if the LMS can't confirm the person's history, refuse
+    // (applications-service then tells the admin to retry) rather than guess.
+    const previousCohort = await findPreviousCohort(parsed.data.email, targetCohort?.id ?? null, {
+      identityHeaders,
+      requireLms: true,
+    });
+    return res.json({
+      eligible: Boolean(targetCohort) && !previousCohort,
+      targetCohort,
+      previousCohort,
+    });
+  } catch (err) {
+    console.error("POST /users/cohort-eligibility error:", err);
+    return res.status(500).json({ error: "Failed to check cohort eligibility" });
   }
 });
 
@@ -1574,15 +1638,16 @@ cohortRouter.get("/:id", async (req: Request, res: Response) => {
       .innerJoin(users, eq(users.id, cohortMembers.userId))
       .where(eq(cohortMembers.cohortId, id));
 
-    const isCohort1 = cohort.name.toLowerCase().includes("cohort 1");
+    // A cohort that no longer takes new people (closed, inactive or ended) is
+    // a past cohort; its members get the "{name} Member" badge.
+    const isPastCohort = !acceptsNewMembers(cohort);
     const membersWithTags = members.map((m) => ({
       ...m,
-      isCohort1,
       cohortName: cohort.name,
-      cohortTag: isCohort1 ? "Cohort 1 Member" : `${cohort.name} Member`,
+      ...pastCohortFields(isPastCohort ? { id: cohort.id, name: cohort.name } : null, cohort.name),
     }));
 
-    return res.json({ ...cohort, isCohort1, members: membersWithTags });
+    return res.json({ ...cohort, isPastCohort, isCohort1: isPastCohort, members: membersWithTags });
   } catch (err) {
     console.error("GET /cohorts/:id error:", err);
     return res.status(500).json({ error: "Failed to fetch cohort" });
@@ -1627,14 +1692,23 @@ cohortRouter.patch("/:id", async (req: Request, res: Response) => {
 
     if (!existingCohort) return res.status(404).json({ error: "Cohort not found" });
 
-    // Guard: Cohort 1 is permanently closed and cannot be reopened
-    if (
-      existingCohort.name.toLowerCase().includes("cohort 1") &&
-      (req.body.status === "open" || req.body.isActive === true)
-    ) {
-      return res.status(400).json({
-        error: "Cohort 1 is permanently closed to new enrolments and cannot be reopened.",
-      });
+    // Guard: a cohort that has been closed can't be reopened once a newer
+    // cohort exists (e.g. Cohort 1 after Cohort 2 starts). Reopening the
+    // newest cohort is still allowed, to undo an accidental close.
+    const reopening =
+      (req.body.status === "open" && existingCohort.status !== "open") ||
+      (req.body.isActive === true && !existingCohort.isActive);
+    if (reopening) {
+      const [newer] = await db
+        .select({ id: cohorts.id, name: cohorts.name })
+        .from(cohorts)
+        .where(sql`${cohorts.createdAt} > ${existingCohort.createdAt}`)
+        .limit(1);
+      if (newer) {
+        return res.status(400).json({
+          error: `${existingCohort.name} is closed and can't be reopened because a newer cohort (${newer.name}) exists.`,
+        });
+      }
     }
 
     const [updated] = await db
@@ -1662,14 +1736,10 @@ cohortRouter.post("/:id/enrol", async (req: Request, res: Response) => {
 
     if (!cohort) return res.status(404).json({ error: "Cohort not found" });
 
-    // Enforce permanent closure of Cohort 1 to all new enrolments
-    if (
-      cohort.status === "closed" ||
-      cohort.name.toLowerCase().includes("cohort 1") ||
-      !cohort.isActive
-    ) {
+    // Only an open cohort takes new people (utils/cohortRules.ts)
+    if (!acceptsNewMembers(cohort)) {
       return res.status(400).json({
-        error: "Cohort 1 is permanently closed to new enrolments. Trainees must be enrolled into Cohort 2.",
+        error: `${cohort.name} is closed to new enrolments. Enrol trainees into the current open cohort.`,
       });
     }
 
@@ -1692,6 +1762,24 @@ cohortRouter.post("/:id/enrol", async (req: Request, res: Response) => {
 
     if (existing) {
       return res.status(200).json({ message: "User already enrolled in cohort", enrolment: existing });
+    }
+
+    // People from an earlier cohort (finished or not) may not join a new one
+    let previousCohort;
+    try {
+      previousCohort = await findPreviousCohortForUser(targetUserId, req.params.id, {
+        identityHeaders: identityHeadersFrom(req),
+        requireLms: true,
+      });
+    } catch (checkErr) {
+      console.error("POST /cohorts/:id/enrol previous-cohort check failed:", checkErr);
+      return res.status(503).json({ error: "Couldn't confirm this person's cohort history right now. Please try again in a minute." });
+    }
+    if (previousCohort) {
+      return res.status(409).json({
+        error: `This person was already in ${previousCohort.name} and can't join a new cohort.`,
+        previousCohort,
+      });
     }
 
     const [enrolment] = await db
@@ -1888,8 +1976,25 @@ cohortRouter.post("/:cohortId/groups/:groupId/members", async (req: Request, res
       .where(and(eq(cohortMembers.userId, userId), eq(cohortMembers.cohortId, cohortId)))
       .limit(1);
 
-    // Auto-enrol user into cohort if not already enrolled
+    // Auto-enrol user into cohort if not already enrolled — but never someone
+    // from an earlier cohort (same rule as approval and manual enrol)
     if (!cohortMember) {
+      let previousCohort;
+      try {
+        previousCohort = await findPreviousCohortForUser(userId, cohortId, {
+          identityHeaders: identityHeadersFrom(req),
+          requireLms: true,
+        });
+      } catch (checkErr) {
+        console.error("POST group members previous-cohort check failed:", checkErr);
+        return res.status(503).json({ error: "Couldn't confirm this person's cohort history right now. Please try again in a minute." });
+      }
+      if (previousCohort) {
+        return res.status(409).json({
+          error: `This person was already in ${previousCohort.name} and can't be added to a group in another cohort.`,
+          previousCohort,
+        });
+      }
       try {
         await db.insert(cohortMembers).values({ cohortId, userId });
         await publishEvent("user.enrolled", {

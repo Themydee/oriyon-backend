@@ -8,6 +8,7 @@ import { applications } from "../db/schema";
 import { publishEvent, publishEventConfirmed } from "../rabbitmq";
 import { refereeVerificationService } from "../services/refereeVerificationService";
 import { getMessagingProvider } from "../messaging";
+import { checkCohortEligibility } from "../utils/cohortEligibility";
 
 const router = Router();
 
@@ -983,6 +984,35 @@ router.patch("/:id", async (req: Request, res: Response) => {
           updatePayload[key] = value;
         }
       }
+    }
+
+    // Approval enrols the person in a cohort and sends the setup email. Check
+    // with user-service first: people from an earlier cohort (finished or not)
+    // may not join a new one, and there must be an open cohort to join.
+    if (parsed.data.status === "approved") {
+      const requestedCohortId =
+        "cohortId" in updatePayload ? (updatePayload.cohortId as string | null) : current.cohortId ?? null;
+      const check = await checkCohortEligibility(req, current.email, requestedCohortId);
+
+      if (!check.ok) {
+        return res.status(503).json({
+          error: "Couldn't confirm this applicant's cohort right now. Nothing was changed — please try again in a minute.",
+        });
+      }
+      if (check.previousCohort) {
+        return res.status(409).json({
+          error: `This applicant was already in ${check.previousCohort.name} and can't be approved into a new cohort.`,
+          previousCohort: check.previousCohort,
+        });
+      }
+      if (!check.targetCohort) {
+        return res.status(409).json({
+          error: "There is no open cohort to enrol this applicant into. Create or open the new cohort first.",
+        });
+      }
+      // Record the cohort they will actually join (closed / Cohort 1 picks are
+      // diverted), so applications can be filtered by cohort afterwards.
+      updatePayload.cohortId = check.targetCohort.id;
     }
 
     if (wasApproved && targetStatus === "rejection_review") {

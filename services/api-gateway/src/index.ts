@@ -1571,7 +1571,8 @@ app.get(
 app.delete(
   "/api/lms/quizzes/admin/attempts",
   authenticate,
-  requireRole("admin", "sub_admin"),
+  // Deletes EVERY quiz attempt in every cohort — full admins only.
+  requireRole("admin"),
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );

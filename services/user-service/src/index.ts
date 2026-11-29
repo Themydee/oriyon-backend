@@ -15,6 +15,7 @@ import { users, cohorts, cohortMembers, groupMembers } from "./db/schema";
 import { eq, and, sql } from "drizzle-orm";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
+import { resolveTargetCohort, findPreviousCohort } from "./utils/cohortRules";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3002;
@@ -78,27 +79,27 @@ async function setupConsumers() {
     async (payload) => {
       const { userId, email, firstName, lastName, phone, cohortId, approvedRole, groupId, physicalSiteId, gender, age } = payload as any;
 
-      // Resolve cohort: ensure Cohort 1 is permanently closed to new enrolments.
-      // If cohortId is Cohort 1, closed, or missing, divert to open Cohort 2.
-      let targetCohortId = cohortId;
-      let targetCohort = null;
-      if (targetCohortId) {
-        const [c] = await db.select().from(cohorts).where(eq(cohorts.id, targetCohortId)).limit(1);
-        targetCohort = c;
+      // Resolve cohort (utils/cohortRules.ts): the requested cohort if it is
+      // still open, otherwise the newest open cohort. applications-service has
+      // already checked this before approving; this is the backstop.
+      const targetCohort = await resolveTargetCohort(cohortId);
+      const targetCohortId = targetCohort?.id ?? null;
+      if (targetCohort && targetCohort.id !== cohortId) {
+        console.log(`[user-service] Approved applicant ${email} enrolled in ${targetCohort.name} (${targetCohort.id}) instead of cohort ${cohortId || "none"}`);
+      }
+      if (!targetCohort) {
+        console.warn(`[user-service] No open cohort for approved applicant ${email} — creating the account without a cohort`);
       }
 
-      if (!targetCohort || targetCohort.status === "closed" || targetCohort.name.toLowerCase().includes("cohort 1") || !targetCohort.isActive) {
-        const openCohorts = await db
-          .select()
-          .from(cohorts)
-          .where(and(eq(cohorts.status, "open"), eq(cohorts.isActive, true)));
-
-        const c2 = openCohorts.find((c) => c.name.toLowerCase().includes("cohort 2")) || openCohorts[0];
-        if (c2) {
-          targetCohortId = c2.id;
-          targetCohort = c2;
-          console.log(`[user-service] Diverted approved applicant ${email} from closed cohort to ${c2.name} (${c2.id})`);
-        }
+      // Members of an earlier cohort may not join a new one. Skip the account
+      // reactivation and the setup email entirely (no retry: it would never pass).
+      const previousCohort = await findPreviousCohort(email, targetCohortId, { requireLms: false });
+      if (previousCohort) {
+        console.warn(
+          `[user-service] BLOCKED approval for ${email}: already a member of ${previousCohort.name} (${previousCohort.id}). ` +
+            `No enrolment, no setup email. Check application ${payload.applicationId || "unknown"}.`,
+        );
+        return;
       }
 
       // Idempotency guard — check if user already exists

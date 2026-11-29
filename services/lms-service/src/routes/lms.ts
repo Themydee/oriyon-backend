@@ -6,7 +6,7 @@ import multer from "multer";
 import { db } from "../index";
 import { weeks, lessons, progress, physicalSessions, sessionGroups, quizzes, quizAttempts, week12Codes, week12Checkins, practicalCheckins, practicalCodes, exams, examQuestions, examSessions, examAnswers, examViolations, examEligibilityOverrides, platformTutorials, appeals, readings, trainerLessonReports, trainerReportAttachments, trainerReportAuditLogs } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
-import { internalHeaders } from "../middleware/internalAuth";
+import { internalHeaders, hasValidInternalSecret } from "../middleware/internalAuth";
 import {
   MAX_ATTACHMENT_BYTES,
   getCloudinaryConfig,
@@ -1121,6 +1121,35 @@ progressRouter.post("/", async (req: Request, res: Response) => {
   }
 });
 
+// POST /lms/progress/cohort-history  Body: { userId }
+// Which cohorts has this person ever had LMS records in? Used by user-service's
+// approval check: revoking an application deletes cohort memberships, but the
+// LMS records (progress is seeded on enrolment) stay, so they still show that
+// the person was in an earlier cohort. Staff only; not exposed via the gateway.
+progressRouter.post("/cohort-history", async (req: Request, res: Response) => {
+  // Staff (approval check, forwarded admin identity) or another service
+  // holding the internal secret (user-service's approval consumer).
+  if (!isStaffRole(req) && !hasValidInternalSecret(req)) return staffOnly(res);
+  const parsed = z.object({ userId: z.string().uuid() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  const { userId } = parsed.data;
+  try {
+    const result = await db.execute(sql`
+      SELECT cohort_id FROM progress WHERE user_id = ${userId}
+      UNION SELECT cohort_id FROM quiz_attempts WHERE user_id = ${userId}
+      UNION SELECT cohort_id FROM week12_checkins WHERE user_id = ${userId}
+      UNION SELECT cohort_id FROM practical_checkins WHERE user_id = ${userId}
+    `);
+    const rows: any[] = Array.isArray(result) ? result : (result as any)?.rows || [];
+    const cohortIds = rows.map((r) => String(r.cohort_id)).filter(Boolean);
+    return res.json({ cohortIds });
+  } catch (err) {
+    console.error("[lms] POST /progress/cohort-history error:", err);
+    return res.status(500).json({ error: "Failed to look up cohort history" });
+  }
+});
+
 // GET /lms/progress/user/:userId/summary — Authoritative user learning & attendance summary
 progressRouter.get("/user/:userId/summary", async (req: Request, res: Response) => {
   try {
@@ -1536,6 +1565,12 @@ quizzesRouter.delete("/admin/attempts/:id", async (req: Request, res: Response) 
 // ADMIN — clear all quiz attempts
 // DELETE /lms/quizzes/admin/attempts
 quizzesRouter.delete("/admin/attempts", async (req: Request, res: Response) => {
+  // Wipes every attempt in every cohort: full admin only (gateway checks too).
+  const role = (req.headers["x-user-role"] as string | undefined)?.trim().toLowerCase();
+  if (role !== "admin") {
+    return res.status(403).json({ error: "Forbidden — only an admin can clear all quiz attempts" });
+  }
+  console.warn(`[lms][audit] ALL quiz attempts cleared by ${req.headers["x-user-email"] || req.headers["x-user-id"] || "unknown"}`);
   try {
     await db.delete(quizAttempts);
     return res.json({ message: "All quiz attempts cleared successfully" });
