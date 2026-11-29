@@ -3,6 +3,7 @@ import { count, eq } from "drizzle-orm";
 import axios from "axios";
 import { db } from "../index";
 import { users, cohorts, cohortMembers } from "../db/schema";
+import { internalHeaders } from "../middleware/internalAuth";
 
 const router = Router();
 
@@ -28,7 +29,7 @@ router.get("/stats", async (_req: Request, res: Response) => {
     let lmsStats = null;
     try {
       const lmsUrl = process.env.LMS_SERVICE_URL || "http://lms-service:3003";
-      const { data } = await axios.get(`${lmsUrl}/lms/stats/summary`, { timeout: 3000 });
+      const { data } = await axios.get(`${lmsUrl}/lms/stats/summary`, { timeout: 3000, headers: internalHeaders() });
       lmsStats = data;
     } catch {
       // lms-service unavailable — return partial stats gracefully

@@ -8,6 +8,7 @@ import {
   communityReplies,
   communityChatMessages,
 } from "../db/schema";
+import { internalHeaders } from "../middleware/internalAuth";
 
 const router = Router();
 
@@ -50,7 +51,7 @@ async function getAuthor(req: Request): Promise<Author | null> {
   let authorAvatar: string | null = null;
   try {
     const r = await fetch(`${process.env.USER_SERVICE_URL}/users/${authorId}`, {
-      headers: { "x-user-id": authorId, "x-user-role": authorRole },
+      headers: { "x-user-id": authorId, "x-user-role": authorRole, ...internalHeaders() },
       signal: AbortSignal.timeout(4000),
     });
     if (r.ok) {

@@ -25,9 +25,13 @@ import statsRouter from "./routes/stats";
 import communityRouter from "./routes/community";
 import { progress, lessons, weeks } from "./db/schema";
 import { eq } from "drizzle-orm";
+import { requireInternalSecret } from "./middleware/internalAuth";
+import { registerHealthCheck, installCrashHandlers } from "./health";
 
 const app = express();
-const PORT = process.env.PORT || 3003;
+const PORT = Number(process.env.PORT) || 3003;
+// Set HOST=127.0.0.1 on a single server (EC2/PM2) so only the gateway can reach this port.
+const HOST = process.env.HOST || "0.0.0.0";
 
 export const queryClient = postgres(process.env.DATABASE_URL!, {
   max: 30,
@@ -46,9 +50,10 @@ app.use(morgan("dev"));
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true, limit: "25mb" }));
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "lms-service" });
-});
+installCrashHandlers("lms-service");
+registerHealthCheck(app, "lms-service", queryClient);
+
+app.use(requireInternalSecret("lms-service"));
 
 app.use("/lms/weeks", weeksRouter);
 app.use("/lms/lessons", lessonsRouter);
@@ -381,8 +386,8 @@ async function ensureDbColumns() {
 }
 
 async function bootstrap() {
-  app.listen(PORT, () => {
-    console.log(`[lms-service] Running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[lms-service] Running on ${HOST}:${PORT}`);
 
     ensureDbColumns().catch((err) => console.error("[lms-service] DB schema init error:", err));
 

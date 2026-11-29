@@ -1,10 +1,16 @@
 import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 
+// The single list of roles the platform issues in access tokens.
+// Note: a "trainee" with an assigned cooperative location (state/LGA/zone) also
+// passes requireRole("coordinator") — see requireRole below.
+export const ROLES = ["trainee", "trainer", "lead_trainer", "coordinator", "admin", "sub_admin", "corper"] as const;
+export type Role = (typeof ROLES)[number];
+
 interface JwtPayload {
   userId: string;
   email: string;
-  role: "trainee" | "trainer" | "lead_trainer" | "coordinator" | "admin" | "sub_admin";
+  role: Role;
   assignedState?: string | null;
   assignedLga?: string | null;
   assignedZone?: string | null;
@@ -46,7 +52,7 @@ export function authenticate(req: Request, res: Response, next: NextFunction) {
 }
 
 
-export function requireRole(...roles: Array<"trainee" | "trainer" | "lead_trainer" | "coordinator" | "admin" | "sub_admin" | "corper">) {
+export function requireRole(...roles: Role[]) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!req.user) {
       return res.status(401).json({ error: "Unauthorized" });
@@ -67,6 +73,22 @@ export function requireRole(...roles: Array<"trainee" | "trainer" | "lead_traine
       return res.status(403).json({ error: "Forbidden — insufficient role" });
     }
     next();
+  };
+}
+
+// Allows the request when the route's :param is the caller's own user id,
+// otherwise falls back to requireRole(...roles).
+export function requireSelfOrRole(param: string, ...roles: Role[]) {
+  const roleCheck = requireRole(...roles);
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+    const target = req.params[param];
+    if (target && req.user.userId && target === req.user.userId) {
+      return next();
+    }
+    return roleCheck(req, res, next);
   };
 }
 

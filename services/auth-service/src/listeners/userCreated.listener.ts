@@ -1,8 +1,9 @@
-import crypto from "crypto";
 import { db } from "../index";
+import { hashToken, generateOneTimeToken } from "../utils/tokens";
 import { authUsers, setupTokens } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
 import { EVENTS } from "../types";
+import { resolveFrontendUrl } from "../utils/urlHelper";
 
 // ─────────────────────────────────────────────
 // handleUserCreated
@@ -92,30 +93,16 @@ export async function handleUserCreated(payload: Record<string, unknown>) {
         .set(updateData)
         .where(eq(authUsers.id, existing.id));
 
-      // Reuse a still-valid setup token, or create a fresh one
-      const [existingToken] = await db
-        .select()
-        .from(setupTokens)
-        .where(eq(setupTokens.userId, existing.id))
-        .limit(1);
+      // Always issue a fresh setup token. Tokens are stored hashed, so an
+      // existing one cannot be read back to re-send; the new email's link is
+      // the one that works.
+      const token = generateOneTimeToken();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 1 week
+      await db.delete(setupTokens).where(eq(setupTokens.userId, existing.id));
+      await db.insert(setupTokens).values({ userId: existing.id, token: hashToken(token), expiresAt });
+      console.log(`[auth-service][handleUserCreated] Issued a fresh setup token for ${email}`);
 
-      let token: string;
-      let expiresAt: Date;
-
-      if (existingToken && existingToken.expiresAt > new Date()) {
-        token = existingToken.token;
-        expiresAt = existingToken.expiresAt;
-        console.log(`[auth-service][handleUserCreated] Reusing valid setup token for ${email}`);
-      } else {
-        // Expired or missing — rotate to a fresh token
-        token = crypto.randomBytes(32).toString("hex");
-        expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 1 week
-        await db.delete(setupTokens).where(eq(setupTokens.userId, existing.id));
-        await db.insert(setupTokens).values({ userId: existing.id, token, expiresAt });
-        console.log(`[auth-service][handleUserCreated] Rotated setup token for ${email}`);
-      }
-
-      const frontendUrl = ((payload as any).baseUrl || (payload as any).origin || process.env.FRONTEND_URL || "https://oriyon.themydee.com").replace(/\/$/, "");
+      const frontendUrl = resolveFrontendUrl((payload as any).baseUrl || (payload as any).origin);
 
       await publishEvent(EVENTS.USER_SETUP_REQUESTED, {
         userId: existing.id,
@@ -146,12 +133,12 @@ export async function handleUserCreated(payload: Record<string, unknown>) {
     });
 
     // ── 3. Generate one-time setup token ─────────────────────────────────────
-    const token = crypto.randomBytes(32).toString("hex");
+    const token = generateOneTimeToken();
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 1 week
 
-    await db.insert(setupTokens).values({ userId, token, expiresAt });
+    await db.insert(setupTokens).values({ userId, token: hashToken(token), expiresAt });
 
-    const frontendUrl = ((payload as any).baseUrl || (payload as any).origin || process.env.FRONTEND_URL || "https://oriyon.themydee.com").replace(/\/$/, "");
+    const frontendUrl = resolveFrontendUrl((payload as any).baseUrl || (payload as any).origin);
 
     // ── 4. Publish — notifications-service sends the welcome email ────────────
     await publishEvent(EVENTS.USER_SETUP_REQUESTED, {

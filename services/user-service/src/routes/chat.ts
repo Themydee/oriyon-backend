@@ -1,13 +1,71 @@
 import { Router, Request, Response } from "express";
 import { eq, desc, asc } from "drizzle-orm";
 import { z } from "zod";
+import crypto from "crypto";
 import { db } from "../index";
 import { supportChatThreads, supportChatMessages } from "../db/schema";
 
 export const chatRouter = Router();
 
-// GET /threads — list threads
+// ─────────────────────────────────────────────
+// ACCESS RULES
+//   Visitors (no login): create a thread, read and post "visitor" messages in a
+//                        thread they hold the session id for.
+//   Support staff:       list all threads, reply as "agent", change status/takeover.
+//   Website chatbot:     the Next.js server posts bot replies as "agent"; it proves
+//                        itself with x-support-bot-key = SUPPORT_CHAT_BOT_KEY.
+// ─────────────────────────────────────────────
+const SUPPORT_STAFF_ROLES = ["admin", "sub_admin", "trainer", "lead_trainer"];
+
+function isSupportStaff(req: Request): boolean {
+  const role = (req.headers["x-user-role"] as string | undefined)?.trim().toLowerCase();
+  return Boolean(role && SUPPORT_STAFF_ROLES.includes(role));
+}
+
+// True only when the request carries the configured bot key (no rollout fallback).
+function hasValidBotKey(req: Request): boolean {
+  const key = process.env.SUPPORT_CHAT_BOT_KEY;
+  const provided = req.headers["x-support-bot-key"];
+  if (!key || typeof provided !== "string") return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(key);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+let warnedMissingBotKey = false;
+function isChatBot(req: Request): boolean {
+  if (!process.env.SUPPORT_CHAT_BOT_KEY) {
+    // Rollout: until the key is configured, keep the bot working but say so.
+    if (!warnedMissingBotKey) {
+      warnedMissingBotKey = true;
+      console.warn("[user-service:chat] SUPPORT_CHAT_BOT_KEY is not set — anyone can post agent messages. Set it in user-service and the website.");
+    }
+    return true;
+  }
+  return hasValidBotKey(req);
+}
+
+// A human support rep replying takes the thread over (the bot stops). The bot's
+// own "agent" replies must not, or it would go quiet after its first answer.
+function isHumanAgentReply(req: Request): boolean {
+  return isSupportStaff(req) && !hasValidBotKey(req);
+}
+
+function canPostAs(req: Request, sender: "visitor" | "agent" | "system"): boolean {
+  return sender === "visitor" || isSupportStaff(req) || isChatBot(req);
+}
+
+// Session ids are the only thing protecting a visitor's thread, so they must be unguessable.
+const STRONG_SESSION_ID = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function newSessionId(): string {
+  return `session-${crypto.randomUUID()}`;
+}
+
+const forbidden = (res: Response) => res.status(403).json({ error: "Forbidden — support staff only" });
+
+// GET /threads — list threads (staff only)
 chatRouter.get("/threads", async (req: Request, res: Response) => {
+  if (!isSupportStaff(req)) return forbidden(res);
   try {
     const { status } = req.query;
     let query = db.select().from(supportChatThreads);
@@ -43,8 +101,8 @@ chatRouter.get("/threads/:sessionId", async (req: Request, res: Response) => {
       .where(eq(supportChatMessages.sessionId, sessionId))
       .orderBy(asc(supportChatMessages.createdAt));
 
-    // Reset unread count when thread is inspected
-    if (thread.unreadCount > 0) {
+    // Reset unread count when a staff member inspects the thread
+    if (thread.unreadCount > 0 && isSupportStaff(req)) {
       await db
         .update(supportChatThreads)
         .set({ unreadCount: 0 })
@@ -88,7 +146,13 @@ chatRouter.post("/threads", async (req: Request, res: Response) => {
 
   try {
     const { sessionId, visitorName, visitorEmail, visitorPhone, initialMessages } = parsed.data;
-    const finalSessionId = sessionId || `session-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+    if ((initialMessages || []).some((m) => !canPostAs(req, m.sender))) {
+      return res.status(403).json({ error: "Only support staff can add agent or system messages" });
+    }
+
+    // Accept a client-chosen id only if it is strong; otherwise generate one.
+    const finalSessionId = sessionId && STRONG_SESSION_ID.test(sessionId) ? sessionId : newSessionId();
     const now = new Date();
 
     const lastMsgText = initialMessages && initialMessages.length > 0
@@ -159,6 +223,10 @@ chatRouter.post("/threads/:sessionId/messages", async (req: Request, res: Respon
     return res.status(400).json({ error: parsed.error.format() });
   }
 
+  if (!canPostAs(req, parsed.data.sender)) {
+    return res.status(403).json({ error: "Only support staff can send agent or system messages" });
+  }
+
   try {
     const sessionId = req.params.sessionId;
     const [thread] = await db
@@ -203,7 +271,7 @@ chatRouter.post("/threads/:sessionId/messages", async (req: Request, res: Respon
       }
     } else if (sender === "agent") {
       nextUnreadCount = 0;
-      nextAgentTakenOver = true;
+      if (isHumanAgentReply(req)) nextAgentTakenOver = true;
       if (thread.status === "open") {
         nextStatus = "in_progress";
       }
@@ -234,6 +302,7 @@ chatRouter.post("/threads/:sessionId/messages", async (req: Request, res: Respon
 
 // PATCH /threads/:sessionId/status — update status
 chatRouter.patch("/threads/:sessionId/status", async (req: Request, res: Response) => {
+  if (!isSupportStaff(req)) return forbidden(res);
   const schema = z.object({
     status: z.enum(["open", "in_progress", "resolved"]),
   });
@@ -281,6 +350,7 @@ chatRouter.patch("/threads/:sessionId/status", async (req: Request, res: Respons
 
 // PATCH /threads/:sessionId/takeover — toggle agent takeover
 chatRouter.patch("/threads/:sessionId/takeover", async (req: Request, res: Response) => {
+  if (!isSupportStaff(req)) return forbidden(res);
   try {
     const sessionId = req.params.sessionId;
     const [thread] = await db

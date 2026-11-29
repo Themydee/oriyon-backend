@@ -13,6 +13,7 @@ import {
 } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
 import { fetchUser } from "./lms";
+import { internalHeaders } from "../middleware/internalAuth";
 import {
   MAX_ATTACHMENT_BYTES,
   getCloudinaryConfig,
@@ -55,16 +56,7 @@ function getAuthUserContext(req: Request) {
         }
       } catch {}
     }
-    if (!userId) {
-      try {
-        const decoded = jwt.decode(token) as any;
-        if (decoded?.id || decoded?.userId || decoded?.sub) {
-          userId = (decoded.userId || decoded.id || decoded.sub)?.toString();
-        }
-        if (!role && decoded?.role) role = decoded.role?.toLowerCase();
-        if (!email && decoded?.email) email = decoded.email;
-      } catch {}
-    }
+    // No jwt.decode() fallback: an unverified token can claim any user and role.
   }
 
   return { userId, role, email, name };
@@ -506,7 +498,7 @@ trainerReportsRouter.post(["/", ""], async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error("[lms-service] Error saving trainer report:", err);
-    return res.status(500).json({ error: "Failed to save trainer report", details: err?.message });
+    return res.status(500).json({ error: "Failed to save trainer report" });
   }
 });
 
@@ -543,6 +535,7 @@ trainerReportsRouter.get("/my-schedule", async (req: Request, res: Response) => 
           "x-user-id": auth.userId,
           "x-user-email": auth.email || "",
           "x-user-role": auth.role || "trainer",
+          ...internalHeaders(),
         },
       });
       if (schedRes.ok) {
@@ -1038,7 +1031,7 @@ trainerReportsRouter.get("/progression-status", async (req: Request, res: Respon
     });
   } catch (err: any) {
     console.error("[lms-service] Error fetching progression status:", err);
-    return res.status(500).json({ error: "Failed to fetch progression status", details: err?.message });
+    return res.status(500).json({ error: "Failed to fetch progression status" });
   }
 });
 

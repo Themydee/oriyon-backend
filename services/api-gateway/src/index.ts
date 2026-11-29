@@ -7,12 +7,22 @@ import rateLimit from "express-rate-limit";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import swaggerUi from "swagger-ui-express";
 import { swaggerSpec } from "./swagger";
-import { authenticate, optionalAuthenticate, requireRole } from "./middleware/auth";
+import { authenticate, optionalAuthenticate, requireRole, requireSelfOrRole } from "./middleware/auth";
 import { requestMetrics, monitoringRouter } from "./monitoring";
 
 const app = express();
 app.set("trust proxy", 1);
 const PORT = process.env.PORT || 3000;
+
+// Log what would otherwise kill the process silently; exit on uncaught
+// exceptions so PM2 restarts a clean gateway.
+process.on("unhandledRejection", (reason) => {
+  console.error("[api-gateway] Unhandled promise rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[api-gateway] Uncaught exception — exiting so PM2 can restart:", err);
+  process.exit(1);
+});
 
 const {
   AUTH_SERVICE_URL,
@@ -25,7 +35,10 @@ const {
 
 const fetchFn: any = (globalThis as any).fetch;
 
-const allowedOrigins = [
+// Exact-match allowlist. Extra origins (e.g. a test environment) go in
+// CORS_ALLOWED_ORIGINS as a comma-separated list — no wildcards or substrings,
+// so look-alike domains such as "themydee.com.evil.io" are rejected.
+const allowedOrigins = new Set([
   "http://localhost:3000",
   "http://localhost:3006",
   "http://localhost:3007",
@@ -34,11 +47,13 @@ const allowedOrigins = [
   "https://oriyoninternational.com",
   "https://shop.oriyoninternational.com",
   "https://www.shop.oriyoninternational.com",
-  "http://oriyon.themydee.com",
   "https://oriyon.themydee.com",
-  "http://themydee.com",
   "https://themydee.com",
-];
+  ...(process.env.CORS_ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => o.trim().replace(/\/$/, ""))
+    .filter(Boolean),
+]);
 
 // Configure helmet with CSP disabled to allow Swagger UI's inline scripts/styles to render successfully
 app.use(
@@ -49,14 +64,11 @@ app.use(
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (
-        !origin ||
-        allowedOrigins.includes(origin) ||
-        origin.endsWith(".vercel.app") ||
-        origin.includes("themydee.com")
-      )
-        return callback(null, true);
-      return callback(new Error("Not allowed by CORS"));
+      // No Origin header = same-origin, server-to-server or curl: not a CORS request
+      if (!origin || allowedOrigins.has(origin)) return callback(null, true);
+      // Answer without CORS headers (the browser then blocks the response)
+      // instead of throwing, which produced a 500 with a stack trace.
+      return callback(null, false);
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -81,17 +93,45 @@ app.use(
     ],
   }),
 );
-app.use(morgan("combined"));
+// Access log without personal data: emails and token values in URLs are masked
+// (e.g. /api/auth/admin/setup-token/:email, ?search=, ?token=).
+morgan.token("safe-url", (req: Request) =>
+  (req.originalUrl || req.url || "")
+    .replace(/[^\s/?&=]+(@|%40)[^\s/?&=]+/gi, "[email]")
+    .replace(/([?&](?:token|search|email|q)=)[^&]*/gi, "$1[redacted]")
+);
+app.use(
+  morgan(':remote-addr - [:date[clf]] ":method :safe-url HTTP/:http-version" :status :res[content-length] - :response-time ms ":user-agent"')
+);
 
 // Identity & internal secret headers are protected. Drop any the
 // client sent so downstream services can never be handed forged roles or internal access.
+// Then attach the real internal secret so services can tell the request came through
+// the gateway (see each service's middleware/internalAuth.ts).
+const INTERNAL_SERVICE_KEY = process.env.INTERNAL_SERVICE_KEY;
+if (!INTERNAL_SERVICE_KEY) {
+  console.warn("[api-gateway] INTERNAL_SERVICE_KEY is not set — downstream services cannot verify requests came from the gateway.");
+}
 app.use((req, _res, next) => {
   delete req.headers["x-internal-secret"];
   for (const header of Object.keys(req.headers)) {
     if (header.startsWith("x-user-")) delete req.headers[header];
   }
+  if (INTERNAL_SERVICE_KEY) req.headers["x-internal-secret"] = INTERNAL_SERVICE_KEY;
   next();
 });
+
+// Headers for calls the gateway makes itself (not via the proxy): the caller's
+// identity (set by `authenticate`) plus the internal secret.
+function internalCallHeaders(req: Request): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(req.headers)) {
+    if (key.startsWith("x-user-") && typeof value === "string") headers[key] = value;
+  }
+  if (req.headers.authorization) headers.authorization = req.headers.authorization;
+  if (INTERNAL_SERVICE_KEY) headers["x-internal-secret"] = INTERNAL_SERVICE_KEY;
+  return headers;
+}
 app.use(requestMetrics);
 
 // ─────────────────────────────────────────────
@@ -185,6 +225,25 @@ function keepPath(req: Request, _res: Response, next: NextFunction) {
   next();
 }
 
+// Applied to every proxy below. Without a timeout, a hung service would hold
+// gateway connections open indefinitely. 60s leaves room for file uploads.
+const PROXY_TIMEOUT_MS = Number(process.env.PROXY_TIMEOUT_MS) || 60_000;
+const PROXY_DEFAULTS = {
+  proxyTimeout: PROXY_TIMEOUT_MS,
+  timeout: PROXY_TIMEOUT_MS,
+  on: {
+    error: (err: Error, req: any, res: any) => {
+      console.error(`[api-gateway] Proxy error for ${req?.method} ${req?.originalUrl || req?.url}:`, err.message);
+      // res is a socket for websocket upgrades; only answer real HTTP responses
+      if (res && typeof res.writeHead === "function" && !res.headersSent) {
+        const timedOut = /timeout|ETIMEDOUT|ESOCKETTIMEDOUT/i.test(err.message);
+        res.writeHead(timedOut ? 504 : 502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "The service is temporarily unavailable. Please try again." }));
+      }
+    },
+  },
+};
+
 // ─────────────────────────────────────────────
 // HEALTH
 // ─────────────────────────────────────────────
@@ -224,49 +283,49 @@ app.post(
   "/api/auth/login",
   loginLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/refresh",
   limiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/logout",
   sessionLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/set-password",
   credentialLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/resend-setup",
   credentialLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/forgot-password",
   credentialLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/reset-password",
   credentialLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/auth/verify",
   sessionLimiter,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/admin/resend-setup/bulk",
@@ -274,21 +333,21 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/auth/admin/resend-setup",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/auth/admin/setup-token/:email",
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 
 // AUTH — protected
@@ -297,7 +356,7 @@ app.patch(
   credentialLimiter,
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: AUTH_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -307,7 +366,7 @@ app.post(
   "/api/applications",
   submissionLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -318,7 +377,7 @@ app.post(
 app.get(
   "/api/applications/referee-form/:token",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -327,7 +386,7 @@ app.post(
   "/api/applications/referee-form/:token",
   submissionLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -337,7 +396,7 @@ app.post(
 app.post(
   "/api/applications/webhooks/messaging",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -349,7 +408,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -360,7 +419,7 @@ app.put(
   "/api/applications/:id/referees/:refereeId",
   submissionLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -372,7 +431,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -382,7 +441,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -392,7 +451,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -402,7 +461,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -414,14 +473,14 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: APPLICATIONS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: APPLICATIONS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/applications/:id/rescue",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -432,7 +491,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -442,7 +501,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -452,7 +511,7 @@ app.patch(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -462,7 +521,7 @@ app.delete(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -474,7 +533,7 @@ app.delete(
 app.get(
   "/api/cooperative",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -484,7 +543,7 @@ app.post(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -494,7 +553,7 @@ app.delete(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -502,7 +561,7 @@ app.delete(
 app.get(
   "/api/cooperative/:id([0-9a-fA-F-]{36})",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -510,7 +569,7 @@ app.get(
 app.get(
   "/api/cooperative/:id/announcements",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -520,7 +579,7 @@ app.post(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -530,7 +589,7 @@ app.delete(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -540,7 +599,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -549,7 +608,7 @@ app.get(
   "/api/cooperative/announcements/broadcast",
   optionalAuthenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -559,7 +618,7 @@ app.patch(
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -569,7 +628,7 @@ app.delete(
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -579,7 +638,7 @@ app.patch(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -588,7 +647,7 @@ app.get(
   "/api/cooperative/check-status",
   publicFormLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -596,7 +655,7 @@ app.get(
 app.post(
   "/api/cooperative/join",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -606,7 +665,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -616,7 +675,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -626,7 +685,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator", "trainer", "lead_trainer", "trainee"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -636,7 +695,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator", "trainer", "lead_trainer", "trainee"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -646,7 +705,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -656,7 +715,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -666,7 +725,19 @@ app.patch(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Decline / remove a pending member (coordinator page). The service limits
+// coordinators to members in their own LGA.
+app.delete(
+  "/api/cooperative/members/:id",
+  authenticate,
+  requireRole("admin", "coordinator"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -676,7 +747,7 @@ app.get(
   authenticate,
   requireRole("admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -685,7 +756,7 @@ app.get(
 app.post(
   "/api/cooperative/payment/initialize",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -693,7 +764,7 @@ app.post(
 app.post(
   "/api/cooperative/payment/verify",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -703,7 +774,7 @@ app.post(
   "/api/cooperative/withdraw",
   authenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -712,7 +783,7 @@ app.post(
   "/api/cooperative/payout",
   authenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -726,7 +797,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -737,7 +808,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -746,7 +817,7 @@ app.post(
 app.use(
   "/api/workshops",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -760,7 +831,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -769,7 +840,7 @@ app.get(
 app.use(
   "/api/events",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -779,17 +850,20 @@ app.use(
 app.use(
   "/api/payments",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
 );
 
 // Funding Desk — Opportunities & Materials
+// Public reads work without a login; a valid token (if sent) is verified here so
+// the service can trust x-user-role for admin actions (see fundingDesk.ts).
 app.use(
   "/api/funding-desk",
+  optionalAuthenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -802,7 +876,7 @@ app.use(
 app.get(
   "/api/shop/products",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -811,7 +885,7 @@ app.get(
 app.post(
   ["/api/shop/checkout", "/api/shop/checkout/*"],
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -820,7 +894,7 @@ app.post(
 app.get(
   "/api/shop/orders/:ref",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -833,7 +907,7 @@ app.get(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -844,7 +918,7 @@ app.patch(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -855,7 +929,7 @@ app.post(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -866,7 +940,7 @@ app.patch(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -877,7 +951,7 @@ app.get(
   authenticate,
   requireRole("admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: SHOP_SERVICE_URL,
     changeOrigin: true,
     pathRewrite: { "^/api/shop": "" },
@@ -891,7 +965,7 @@ app.get(
 app.post(
   "/api/complaints",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -899,7 +973,7 @@ app.post(
 app.get(
   "/api/complaints/:trackingCode",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -912,7 +986,7 @@ app.post(
   "/api/contact",
   publicFormLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -921,7 +995,7 @@ app.post(
   "/api/newsletter/subscribe",
   publicFormLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -930,7 +1004,7 @@ app.delete(
   "/api/newsletter/unsubscribe",
   publicFormLimiter,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -942,7 +1016,7 @@ app.delete(
 app.get(
   "/api/blog*",
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -952,7 +1026,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -962,7 +1036,7 @@ app.patch(
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -972,7 +1046,7 @@ app.delete(
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -987,35 +1061,37 @@ app.delete(
 app.get(
   "/api/users",
   authenticate,
+  requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/users",
   authenticate,
+  requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/users/bulk-email",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/users/trainers/email",
   authenticate,
   requireRole("admin", "sub_admin", "lead_trainer", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/users/bulk-status",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 // ADMIN — aggregated results for quizzes and exams
@@ -1025,20 +1101,41 @@ app.get(
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   async (req: Request, res: Response) => {
     try {
-      const authHeader = req.headers.authorization ?? "";
+      const headers = internalCallHeaders(req);
+      const timeout = () => AbortSignal.timeout(15000);
 
-      const [quizResp, examResp, usersResp] = await Promise.all([
-        fetchFn(`${LMS_SERVICE_URL}/api/lms/quizzes/admin/attempts`, { headers: { Authorization: authHeader } }),
-        fetchFn(`${LMS_SERVICE_URL}/api/lms/exams/admin/sessions`, { headers: { Authorization: authHeader } }),
-        fetchFn(`${USER_SERVICE_URL}/api/users?limit=1000`, { headers: { Authorization: authHeader } }),
+      const [quizResp, examResp] = await Promise.all([
+        fetchFn(`${LMS_SERVICE_URL}/api/lms/quizzes/admin/attempts`, { headers, signal: timeout() }),
+        fetchFn(`${LMS_SERVICE_URL}/api/lms/exams/admin/sessions`, { headers, signal: timeout() }),
       ]);
 
       const quizAttempts = quizResp && quizResp.ok ? await quizResp.json() : [];
       const examSessions = examResp && examResp.ok ? await examResp.json() : [];
-      const rawUsersData = usersResp && usersResp.ok ? await usersResp.json() : [];
-      const users = Array.isArray(rawUsersData) ? rawUsersData : Array.isArray(rawUsersData?.data) ? rawUsersData.data : Array.isArray(rawUsersData?.users) ? rawUsersData.users : [];
 
-      const userMap = new Map((users || []).map((u: any) => [u.id, u]));
+      // Look up only the users that appear in the results (previously the first
+      // 1,000 users were fetched, so anyone beyond that showed with no name).
+      const userIds = [
+        ...new Set(
+          [...(quizAttempts || []), ...(examSessions || [])]
+            .map((r: any) => r?.userId)
+            .filter((id: unknown): id is string => typeof id === "string" && id.length > 0)
+        ),
+      ];
+      const userMap = new Map<string, any>();
+      for (let i = 0; i < userIds.length; i += 1000) {
+        const lookupResp = await fetchFn(`${USER_SERVICE_URL}/users/lookup-by-ids`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: JSON.stringify({ ids: userIds.slice(i, i + 1000) }),
+          signal: timeout(),
+        });
+        if (!lookupResp?.ok) {
+          console.error(`[api-gateway] admin results: user lookup failed (${lookupResp?.status})`);
+          continue;
+        }
+        const lookupData = await lookupResp.json();
+        for (const u of lookupData?.data ?? []) userMap.set(u.id, u);
+      }
 
       const combined: any[] = [];
 
@@ -1085,57 +1182,57 @@ app.post(
   "/api/users/:id/kyc-submit",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/users/:id/kyc-status",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/users/:id/kyc-details",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/users/kyc/files/download",
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/users/kyc/webhook/:provider",
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 app.patch(
   "/api/users/:id/id-document",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/users/:id/id-document/meta",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/users/:id/id-document",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/users/:id/kyc-verify",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 // Generic user CRUD — after sub-paths
@@ -1143,19 +1240,20 @@ app.get(
   "/api/users/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/users/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/users/:id",
   authenticate,
+  requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1166,67 +1264,67 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/cohorts/:id/analytics",
   authenticate,
   requireRole("admin", "sub_admin", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/cohorts",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/cohorts",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/cohorts/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/cohorts/:id",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/cohorts/:id/enrol",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/cohorts/:id/notify-group-assignment",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/cohorts/:id/groups",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/cohorts/:id/groups",
   authenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1235,7 +1333,7 @@ app.get(
   "/api/groups/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1245,7 +1343,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1255,7 +1353,7 @@ app.patch(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1265,7 +1363,7 @@ app.delete(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1275,7 +1373,7 @@ app.delete(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1284,7 +1382,7 @@ app.get(
   "/api/groups/:id/members",
   authenticate,
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1294,7 +1392,7 @@ app.post(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1304,7 +1402,7 @@ app.delete(
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1314,7 +1412,7 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: USER_SERVICE_URL,
     changeOrigin: true,
   }),
@@ -1322,29 +1420,36 @@ app.get(
 // ─────────────────────────────────────────────
 // LMS — weeks
 // ─────────────────────────────────────────────
+// Who may create/edit LMS content (weeks, lessons, quizzes, exams, sessions)
+const LMS_STAFF_ROLES = ["admin", "sub_admin", "trainer", "lead_trainer"] as const;
+// Who may read another user's LMS progress / results
+const LMS_VIEWER_ROLES = ["admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"] as const;
+
 app.get(
   "/api/lms/weeks",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/weeks",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/weeks/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/weeks/:id",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1354,7 +1459,7 @@ app.use(
   "/api/lms/curriculum",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1364,19 +1469,21 @@ app.get(
   "/api/lms/lessons/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/lessons",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/lessons/:id",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1387,25 +1494,27 @@ app.post(
   "/api/lms/progress",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/progress/cohort/:cohortId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/progress/user/:userId/summary",
   authenticate,
+  requireSelfOrRole("userId", ...LMS_VIEWER_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/progress/:userId",
   authenticate,
+  requireSelfOrRole("userId", ...LMS_VIEWER_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1415,25 +1524,28 @@ app.get(
   "/api/lms/sessions",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/sessions",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/sessions/:id",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/sessions/:id/assign",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1443,7 +1555,7 @@ app.get(
   "/api/lms/stats/summary",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1454,63 +1566,67 @@ app.get(
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/quizzes/admin/attempts",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/quizzes/admin/attempts/:id",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/quizzes/week/:weekId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/quizzes/user/:userId/passed",
   authenticate,
+  requireSelfOrRole("userId", ...LMS_VIEWER_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/quizzes/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/quizzes",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/quizzes/:id",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/quizzes/:id/attempt",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/quizzes/:id/attempts/:userId",
   authenticate,
+  requireSelfOrRole("userId", ...LMS_VIEWER_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1522,163 +1638,165 @@ app.get(
   "/api/lms/exams",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/exams",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/sessions/:sessionId/result",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/sessions/:sessionId/answers",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/exams/sessions/:sessionId/autosave",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/exams/sessions/:sessionId/submit",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/exams/sessions/:sessionId/violations",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/exams/questions/:questionId",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/exams/questions/:questionId",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/exams/answers/:answerId/mark",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/eligibility",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/admin/eligibility-overrides",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/exams/admin/eligibility-override",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/exams/admin/eligibility-override/:overrideId",
   authenticate,
   requireRole("admin", "sub_admin"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/admin/sessions",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/exams/admin/sessions/:sessionId",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/exams/admin/user/:userId/exam/:examId",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/admin/user/:userId/sessions",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/:id",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/exams/:id",
   authenticate,
+  requireRole(...LMS_STAFF_ROLES),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/:id/quiz-requirements",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/:id/questions",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/exams/:id/questions",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/exams/:id/sessions/start",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/exams/:id/sessions",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1688,45 +1806,47 @@ app.post(
   "/api/lms/week12/codes",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/week12/codes/:cohortId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/week12/checkin",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/week12/admin/checkin",
   authenticate,
-  requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
+  // Same roles the Corper Hub / Week 12 pages are shown to (admin/layout.tsx).
+  requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/week12/admin/checkin",
   authenticate,
-  requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
+  // Same roles the Corper Hub / Week 12 pages are shown to (admin/layout.tsx).
+  requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/week12/checkins/:cohortId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/week12/checkins/:cohortId/:userId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1736,53 +1856,54 @@ app.get(
   "/api/lms/practical/checkins/:cohortId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/practical/checkins",
   authenticate,
-  requireRole("admin", "sub_admin", "trainer", "lead_trainer", "coordinator"),
+  // corper could already DELETE practical check-ins; let them record them too.
+  requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/practical/checkins/user/:userId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/practical/checkins/:cohortId",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/practical/checkins/user/:userId",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/practical/code",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/practical/code/user/:userId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/practical/verify-code",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1792,26 +1913,26 @@ app.get(
   "/api/lms/appeals",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/appeals/user/:userId",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/appeals",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/appeals/:id",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1820,28 +1941,28 @@ app.patch(
 app.get(
   "/api/lms/tutorials",
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/tutorials",
   authenticate,
   requireRole("admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/tutorials/:id",
   authenticate,
   requireRole("admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/tutorials/:id",
   authenticate,
   requireRole("admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1850,28 +1971,28 @@ app.delete(
 app.get(
   "/api/lms/readings*",
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/readings",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.patch(
   "/api/lms/readings/:id",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.delete(
   "/api/lms/readings/:id",
   authenticate,
   requireRole("admin", "sub_admin", "trainer", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1881,45 +2002,45 @@ app.post(
   "/api/lms/trainer-reports",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/trainer-reports/my-reports",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/trainer-reports/progression-status",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.get(
   "/api/lms/trainer-reports/admin/all",
   authenticate,
   requireRole("admin", "sub_admin", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/trainer-reports/:id/epa-confirm",
   authenticate,
   requireRole("admin", "sub_admin", "lead_trainer"),
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/trainer-reports/:id/mark-delivered",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.use(
   "/api/lms/trainer-reports",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 
@@ -1932,29 +2053,32 @@ app.post(
   submissionLimiter,
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 // Staff queue — declared explicitly; the bare path is not proxied by app.use below
 app.get(
   "/api/tickets",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 app.use(
   "/api/tickets",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
 // SUPPORT LIVE CHAT (user-service)
 // ─────────────────────────────────────────────
+// Visitors use it without logging in; staff send their token so user-service can
+// allow listing threads, agent replies, status changes and takeover (see chat.ts).
 app.use(
   "/api/support-chat",
+  optionalAuthenticate,
   keepPath,
-  createProxyMiddleware({ target: USER_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
@@ -1965,20 +2089,20 @@ app.post(
   chatLimiter,
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.post(
   "/api/lms/community/questions",
   submissionLimiter,
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 app.use(
   "/api/lms/community",
   authenticate,
   keepPath,
-  createProxyMiddleware({ target: LMS_SERVICE_URL, changeOrigin: true }),
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────

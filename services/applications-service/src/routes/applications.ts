@@ -5,11 +5,25 @@ import { v4 as uuidv4 } from "uuid";
 import postgres from "postgres";
 import { db } from "../index";
 import { applications } from "../db/schema";
-import { publishEvent } from "../rabbitmq";
+import { publishEvent, publishEventConfirmed } from "../rabbitmq";
 import { refereeVerificationService } from "../services/refereeVerificationService";
 import { getMessagingProvider } from "../messaging";
 
 const router = Router();
+
+// Put back every column a failed PATCH changed, so the application is left
+// exactly as it was and the admin can simply retry.
+async function revertApplicationUpdate(
+  id: string,
+  current: Record<string, any>,
+  updatePayload: Record<string, any>
+) {
+  const revert: Record<string, any> = {};
+  for (const key of Object.keys(updatePayload)) {
+    revert[key] = current[key] ?? null;
+  }
+  await db.update(applications).set(revert as any).where(eq(applications.id, id));
+}
 
 // ─────────────────────────────────────────────
 // VALIDATION SCHEMAS
@@ -366,7 +380,7 @@ router.post("/", async (req: Request, res: Response) => {
       return res.status(409).json({ error: "An application with this email or phone number already exists." });
     }
     console.error("[POST /applications Error]:", err);
-    return res.status(500).json({ error: err?.message || "Failed to submit application" });
+    return res.status(500).json({ error: "Failed to submit application" });
   }
 });
 
@@ -884,7 +898,7 @@ router.patch("/:id/rescue", async (req: Request, res: Response) => {
     return res.json(parseArrayFields(updated));
   } catch (err: any) {
     console.error("[applications-service][rescue] Error:", err);
-    return res.status(500).json({ error: err?.message || "Failed to rescue application" });
+    return res.status(500).json({ error: "Failed to rescue application" });
   }
 });
 
@@ -909,11 +923,12 @@ const validApplicationColumns = new Set([
 // PATCH /applications/:id — Manual Administrative Updates
 // ─────────────────────────────────────────────
 router.patch("/:id", async (req: Request, res: Response) => {
-  console.log("[PATCH] body received:", JSON.stringify(req.body, null, 2));
+  // Log which fields changed, never their values (applications hold personal data)
+  console.log(`[PATCH] application ${req.params.id} fields:`, Object.keys(req.body || {}).join(", "));
 
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) {
-    console.log("[PATCH] validation failed:", JSON.stringify(parsed.error.flatten(), null, 2));
+    console.log(`[PATCH] validation failed for ${req.params.id}:`, Object.keys(parsed.error.flatten().fieldErrors).join(", "));
     return res.status(400).json({ error: parsed.error.flatten() });
   }
 
@@ -982,11 +997,24 @@ router.patch("/:id", async (req: Request, res: Response) => {
       updatePayload.archivedAt = new Date();
     }
 
+    // Only apply the change if the status is still what we read above. If two
+    // admins act at once, the second gets a 409 instead of a duplicate approval
+    // (which would create a second user account with a different id).
     const [updated] = await db
       .update(applications)
       .set(updatePayload as any)
-      .where(eq(applications.id, req.params.id))
+      .where(
+        parsed.data.status
+          ? and(eq(applications.id, req.params.id), eq(applications.status, current.status))
+          : eq(applications.id, req.params.id)
+      )
       .returning();
+
+    if (!updated && parsed.data.status) {
+      return res.status(409).json({
+        error: "This application was just updated by someone else. Please reload it and try again.",
+      });
+    }
 
     if (!updated)
       return res.status(404).json({ error: "Application not found" });
@@ -1000,30 +1028,54 @@ router.patch("/:id", async (req: Request, res: Response) => {
       });
     }
 
+    // Approval creates the user account and sends the setup email downstream.
+    // If the event can't be delivered, undo the status change so the
+    // application never sits at "approved" with no account behind it.
     if (parsed.data.status && updated.status === "approved") {
       const userId = uuidv4();
-      await publishEvent("application.approved", {
-        applicationId: updated.id,
-        userId,
-        email: updated.email,
-        firstName: updated.firstName,
-        lastName: updated.lastName,
-        phone: updated.phone,
-        cohortId: updated.cohortId,
-        approvedRole: updated.approvedRole,
-        gender: updated.gender || undefined,
-        age: updated.age || undefined,
-        groupId: groupId || undefined,
-        physicalSiteId: updated.trainingSiteId || undefined,
-      });
+      try {
+        await publishEventConfirmed("application.approved", {
+          applicationId: updated.id,
+          userId,
+          email: updated.email,
+          firstName: updated.firstName,
+          lastName: updated.lastName,
+          phone: updated.phone,
+          cohortId: updated.cohortId,
+          approvedRole: updated.approvedRole,
+          gender: updated.gender || undefined,
+          age: updated.age || undefined,
+          groupId: groupId || undefined,
+          physicalSiteId: updated.trainingSiteId || undefined,
+        });
+      } catch (publishErr) {
+        console.error(`[applications-service][PATCH] Approval event failed for ${updated.id}; reverting:`, publishErr);
+        await revertApplicationUpdate(updated.id, current, updatePayload).catch((revertErr) =>
+          console.error(`[applications-service][PATCH] REVERT FAILED for ${updated.id} — check this application manually:`, revertErr)
+        );
+        return res.status(503).json({
+          error: "The approval could not be completed because the messaging service is unavailable. Nothing was changed — please try again in a minute.",
+        });
+      }
     }
 
     if (parsed.data.status && updated.status === "rejection_review") {
       if (wasApproved) {
-        await publishEvent("application.revoked", {
-          applicationId: updated.id,
-          email: updated.email,
-        });
+        // Revoking deactivates the user's account downstream — same rule as approval
+        try {
+          await publishEventConfirmed("application.revoked", {
+            applicationId: updated.id,
+            email: updated.email,
+          });
+        } catch (publishErr) {
+          console.error(`[applications-service][PATCH] Revoke event failed for ${updated.id}; reverting:`, publishErr);
+          await revertApplicationUpdate(updated.id, current, updatePayload).catch((revertErr) =>
+            console.error(`[applications-service][PATCH] REVERT FAILED for ${updated.id} — check this application manually:`, revertErr)
+          );
+          return res.status(503).json({
+            error: "The change could not be completed because the messaging service is unavailable. Nothing was changed — please try again in a minute.",
+          });
+        }
       }
       await publishEvent("application.rejection_review", {
         applicationId: updated.id,
@@ -1045,7 +1097,7 @@ router.patch("/:id", async (req: Request, res: Response) => {
     return res.json(parseArrayFields(updated));
   } catch (err: any) {
     console.error("[applications-service][PATCH] Error updating application:", err);
-    return res.status(500).json({ error: err?.message || "Failed to update application" });
+    return res.status(500).json({ error: "Failed to update application" });
   }
 });
 

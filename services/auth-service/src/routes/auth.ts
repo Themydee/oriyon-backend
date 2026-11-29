@@ -3,12 +3,18 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import { z } from "zod";
-import { eq, and, sql, ilike, gte, desc, isNull } from "drizzle-orm";
+import { eq, and, sql, ilike, gte, desc, isNull, inArray, lt } from "drizzle-orm";
 import { db } from "../index";
 import { authUsers, refreshTokens, setupTokens, loginEvents, loginAttemptCounters } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
 import { EVENTS } from "../types";
 import { getClientFrontendUrl } from "../utils/urlHelper";
+import { internalHeaders } from "../middleware/internalAuth";
+import { hashToken, tokenLookupValues, generateOneTimeToken } from "../utils/tokens";
+
+// After a refresh token is rotated, the old one keeps working this long so two
+// browser tabs refreshing at the same moment don't log each other out.
+const REFRESH_ROTATION_GRACE_MS = 30_000;
 
 const router = Router();
 
@@ -69,13 +75,11 @@ function generateRefreshToken(userId: string) {
   );
 }
 
+// Stored hashed (see utils/tokens.ts). Throws on failure: handing out a refresh
+// token that was never saved only produces a confusing logout later.
 async function saveRefreshToken(userId: string, token: string) {
-  try {
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-    await db.insert(refreshTokens).values({ userId, token, expiresAt });
-  } catch (err) {
-    console.warn("[auth] saveRefreshToken warning:", err);
-  }
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+  await db.insert(refreshTokens).values({ userId, token: hashToken(token), expiresAt });
 }
 
 // Records a login / set-password / reset-password attempt for the
@@ -223,7 +227,7 @@ router.post("/login", async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error("[auth] login error:", err);
     await recordLoginEvent(req, "login", false, "server_error", { email: parsed.data.email });
-    return res.status(500).json({ error: "Internal server error", message: err?.message || String(err) });
+    return res.status(500).json({ error: "Internal server error" });
   }
 });
 
@@ -234,19 +238,24 @@ router.post("/refresh", async (req: Request, res: Response) => {
   const { refreshToken } = req.body;
   if (!refreshToken) return res.status(400).json({ error: "Refresh token required" });
 
+  let payload: { userId: string };
   try {
-    const payload = jwt.verify(
-      refreshToken,
-      process.env.JWT_REFRESH_SECRET!
-    ) as { userId: string };
+    payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET!) as { userId: string };
+  } catch {
+    return res.status(401).json({ error: "Invalid refresh token" });
+  }
 
+  const lookup = tokenLookupValues(refreshToken);
+  if (lookup.length === 0) return res.status(401).json({ error: "Invalid refresh token" });
+
+  try {
     const [stored] = await db
       .select()
       .from(refreshTokens)
-      .where(eq(refreshTokens.token, refreshToken))
+      .where(inArray(refreshTokens.token, lookup))
       .limit(1);
 
-    if (!stored || stored.expiresAt < new Date()) {
+    if (!stored || stored.expiresAt < new Date() || stored.userId !== payload.userId) {
       return res.status(401).json({ error: "Invalid or expired refresh token" });
     }
 
@@ -261,9 +270,34 @@ router.post("/refresh", async (req: Request, res: Response) => {
     }
 
     const accessToken = generateAccessToken(user);
-    return res.json({ accessToken });
-  } catch {
-    return res.status(401).json({ error: "Invalid refresh token" });
+
+    // Clients that store the rotated token send { rotate: true } (the website
+    // does). Older clients (e.g. the shop app) keep their current token until
+    // they are updated, so they are not logged out.
+    if (req.body?.rotate !== true) {
+      return res.json({ accessToken });
+    }
+
+    // Rotate: issue a new refresh token and let the old one lapse after a short
+    // grace period, so a stolen refresh token stops working once the real
+    // user's browser refreshes.
+    const newRefreshToken = generateRefreshToken(user.id);
+    await saveRefreshToken(user.id, newRefreshToken);
+    const graceEnd = new Date(Date.now() + REFRESH_ROTATION_GRACE_MS);
+    if (stored.expiresAt > graceEnd) {
+      await db.update(refreshTokens).set({ expiresAt: graceEnd }).where(eq(refreshTokens.id, stored.id));
+    }
+
+    // Opportunistic cleanup of this user's expired rows
+    await db
+      .delete(refreshTokens)
+      .where(and(eq(refreshTokens.userId, user.id), lt(refreshTokens.expiresAt, new Date())))
+      .catch((cleanupErr: unknown) => console.warn("[auth] refresh token cleanup failed:", cleanupErr));
+
+    return res.json({ accessToken, refreshToken: newRefreshToken });
+  } catch (err) {
+    console.error("[auth] refresh error:", err);
+    return res.status(500).json({ error: "Internal server error" });
   }
 });
 
@@ -271,9 +305,13 @@ router.post("/refresh", async (req: Request, res: Response) => {
 // POST /auth/logout
 // ─────────────────────────────────────────────
 router.post("/logout", async (req: Request, res: Response) => {
-  const { refreshToken } = req.body;
-  if (refreshToken) {
-    await db.delete(refreshTokens).where(eq(refreshTokens.token, refreshToken));
+  const lookup = tokenLookupValues(req.body?.refreshToken);
+  if (lookup.length > 0) {
+    try {
+      await db.delete(refreshTokens).where(inArray(refreshTokens.token, lookup));
+    } catch (err) {
+      console.error("[auth] logout error:", err);
+    }
   }
   return res.json({ message: "Logged out" });
 });
@@ -306,13 +344,16 @@ router.post("/set-password", async (req: Request, res: Response) => {
   }
 
   const { token, password } = parsed.data;
+  const lookup = tokenLookupValues(token);
 
   try {
-    const [setupToken] = await db
-      .select()
-      .from(setupTokens)
-      .where(eq(setupTokens.token, token))
-      .limit(1);
+    const [setupToken] = lookup.length
+      ? await db
+          .select()
+          .from(setupTokens)
+          .where(inArray(setupTokens.token, lookup))
+          .limit(1)
+      : [];
 
     if (!setupToken) {
       await recordLoginEvent(req, "set_password", false, "invalid_token");
@@ -410,10 +451,16 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
 
     if (!user || !user.isActive) return res.json(genericResponse);
 
-    const token = crypto.randomBytes(32).toString("hex");
+    const token = generateOneTimeToken();
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
 
-    await db.insert(setupTokens).values({ userId: user.id, token, expiresAt });
+    // Only the newest reset link works: cancel any earlier unused ones.
+    // (Active users have a password, so none of these are first-time setup links.)
+    await db
+      .update(setupTokens)
+      .set({ used: true })
+      .where(and(eq(setupTokens.userId, user.id), eq(setupTokens.used, false)));
+    await db.insert(setupTokens).values({ userId: user.id, token: hashToken(token), expiresAt });
 
     const baseUrl = getClientFrontendUrl(req);
     await publishEvent(EVENTS.PASSWORD_RESET_REQUESTED, {
@@ -434,10 +481,10 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
 
 // Create a fresh 7-day setup token and publish the setup email event.
 async function issueSetupLink(req: Request, user: { id: string; email: string }) {
-  const token = crypto.randomBytes(32).toString("hex");
+  const token = generateOneTimeToken();
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days (1 week) for setup
 
-  await db.insert(setupTokens).values({ userId: user.id, token, expiresAt });
+  await db.insert(setupTokens).values({ userId: user.id, token: hashToken(token), expiresAt });
 
   const baseUrl = getClientFrontendUrl(req);
   try {
@@ -454,7 +501,7 @@ async function issueSetupLink(req: Request, user: { id: string; email: string })
     // the next bulk run treat this person as "already has a valid link".
     await db
       .delete(setupTokens)
-      .where(eq(setupTokens.token, token))
+      .where(eq(setupTokens.token, hashToken(token)))
       .catch((cleanupErr: unknown) => console.error("[auth] setup token cleanup failed:", cleanupErr));
     throw err;
   }
@@ -465,7 +512,7 @@ async function issueSetupLink(req: Request, user: { id: string; email: string })
 async function findUserProfileByEmail(email: string, callerId: string, callerRole: string) {
   const base = process.env.USER_SERVICE_URL || "http://localhost:3002";
   const r = await fetch(`${base}/users?search=${encodeURIComponent(email)}&limit=20`, {
-    headers: { "x-user-id": callerId, "x-user-role": callerRole },
+    headers: { "x-user-id": callerId, "x-user-role": callerRole, ...internalHeaders() },
   });
   if (!r.ok) throw new Error(`user-service responded ${r.status}`);
   const body: any = await r.json();
@@ -515,7 +562,7 @@ async function lookupProfilesByIds(ids: string[], callerId: string, callerRole: 
   for (let i = 0; i < ids.length; i += 500) {
     const r = await fetch(`${base}/users/lookup-by-ids`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-user-id": callerId, "x-user-role": callerRole },
+      headers: { "content-type": "application/json", "x-user-id": callerId, "x-user-role": callerRole, ...internalHeaders() },
       body: JSON.stringify({ ids: ids.slice(i, i + 500) }),
     });
     if (!r.ok) throw new Error(`user-service responded ${r.status}`);
@@ -706,13 +753,16 @@ router.post("/reset-password", async (req: Request, res: Response) => {
   }
 
   const { token, password } = parsed.data;
+  const lookup = tokenLookupValues(token);
 
   try {
-    const [setupToken] = await db
-      .select()
-      .from(setupTokens)
-      .where(eq(setupTokens.token, token))
-      .limit(1);
+    const [setupToken] = lookup.length
+      ? await db
+          .select()
+          .from(setupTokens)
+          .where(inArray(setupTokens.token, lookup))
+          .limit(1)
+      : [];
 
     if (!setupToken || setupToken.used || setupToken.expiresAt < new Date()) {
       await recordLoginEvent(req, "reset_password", false, "invalid_or_expired_token", setupToken ? { id: setupToken.userId } : undefined);
@@ -802,10 +852,16 @@ router.patch("/change-password", async (req: Request, res: Response) => {
 
 // ─────────────────────────────────────────────
 // GET /auth/admin/setup-token/:email
-// Admin only — fetch setup token for manual copying
+// Admin only — issue a setup token for manual copying ("Copy setup link").
+//
+// Tokens are stored hashed, so an existing one cannot be read back; a fresh
+// 7-day token is issued instead (earlier emailed links keep working). Only for
+// accounts that have not set a password yet — otherwise this would let an
+// admin take over an active account. Every use is written to the audit log.
 // ─────────────────────────────────────────────
 router.get("/admin/setup-token/:email", async (req: Request, res: Response) => {
   const callerRole = req.headers["x-user-role"] as string;
+  const callerId = (req.headers["x-user-id"] as string | undefined) || "unknown";
   if (callerRole !== "admin") {
     return res.status(403).json({ error: "Forbidden — admin only" });
   }
@@ -816,30 +872,28 @@ router.get("/admin/setup-token/:email", async (req: Request, res: Response) => {
     const [user] = await db
       .select()
       .from(authUsers)
-      .where(eq(authUsers.email, email))
+      .where(sql`LOWER(TRIM(${authUsers.email})) = ${email.trim().toLowerCase()}`)
       .limit(1);
 
     if (!user) {
       return res.status(404).json({ error: "User not found in auth system" });
     }
-
-    const [setupToken] = await db
-      .select()
-      .from(setupTokens)
-      .where(
-        and(
-          eq(setupTokens.userId, user.id),
-          eq(setupTokens.used, false)
-        )
-      )
-      .orderBy(setupTokens.createdAt)
-      .limit(1);
-
-    if (!setupToken) {
-      return res.status(404).json({ error: "No active setup token found" });
+    if (user.passwordHash) {
+      return res.status(409).json({ error: "This account has already set a password. Ask the user to use 'Forgot password' instead." });
+    }
+    if (user.revokedAt) {
+      return res.status(409).json({ error: "This person's application was revoked. Approve the application again first." });
     }
 
-    return res.json({ token: setupToken.token });
+    const token = generateOneTimeToken();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+    await db.insert(setupTokens).values({ userId: user.id, token: hashToken(token), expiresAt });
+
+    console.warn(
+      `[auth][audit] Admin ${callerId} issued a manual setup link for user ${user.id} at ${new Date().toISOString()}`
+    );
+
+    return res.json({ token, expiresAt: expiresAt.toISOString() });
   } catch (err) {
     console.error("[auth] fetch setup token error:", err);
     return res.status(500).json({ error: "Internal server error" });

@@ -11,6 +11,59 @@ export const userRouter = Router();
 export const cohortRouter = Router();
 
 // ─────────────────────────────────────────────
+// CALLER PERMISSIONS
+// Identity comes from the x-user-* headers set by the api-gateway after it
+// verifies the JWT (see middleware/internalAuth.ts for the gateway check).
+// ─────────────────────────────────────────────
+
+// Can manage any user (create, deactivate, change role/status)
+const USER_ADMIN_ROLES = ["admin", "sub_admin"];
+// Can list and view other users' profiles (admin dashboard pages)
+const STAFF_ROLES = ["admin", "sub_admin", "trainer", "lead_trainer", "corper", "coordinator"];
+// Can assign a physical training site to other users (cohorts page)
+const SITE_ASSIGNER_ROLES = ["trainer", "lead_trainer", "corper"];
+// Roles only a full admin may grant, and accounts only a full admin may edit
+const PRIVILEGED_ROLES = ["admin", "sub_admin"];
+// Fields a user may change on their own profile
+const SELF_EDITABLE_FIELDS = new Set([
+  "firstName",
+  "lastName",
+  "phone",
+  "address",
+  "passportPicture",
+  "passportUrl",
+  "avatarUrl",
+  "photo",
+  "specialization",
+  "idType",
+  "idDocument",
+  "idDocumentUrl",
+  "idFilename",
+  "idMimeType",
+]);
+
+function getCaller(req: Request) {
+  const header = (name: string) => {
+    const v = req.headers[name];
+    return typeof v === "string" && v.trim() !== "" ? v.trim() : null;
+  };
+  const role = header("x-user-role")?.toLowerCase() ?? null;
+  // Same rule as the gateway's requireRole: a trainee with an assigned
+  // cooperative location also acts as a coordinator.
+  const isTraineeCoordinator =
+    role === "trainee" &&
+    Boolean(header("x-user-assigned-state") || header("x-user-assigned-lga") || header("x-user-assigned-zone"));
+  return {
+    userId: header("x-user-id"),
+    email: header("x-user-email")?.toLowerCase() ?? null,
+    role,
+    isUserAdmin: Boolean(role && USER_ADMIN_ROLES.includes(role)),
+    isFullAdmin: role === "admin",
+    isStaff: Boolean(role && STAFF_ROLES.includes(role)) || isTraineeCoordinator,
+  };
+}
+
+// ─────────────────────────────────────────────
 // USERS
 // ─────────────────────────────────────────────
 
@@ -116,6 +169,9 @@ function normalizeUserRow(user: any) {
 // GET /users
 // Supports: ?page=1&limit=50&search=john&role=trainee
 userRouter.get("/", async (req: Request, res: Response) => {
+  if (!getCaller(req).isStaff) {
+    return res.status(403).json({ error: "Forbidden — insufficient role" });
+  }
   try {
     const page = Math.max(1, parseInt(req.query.page as string) || 1);
     const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit as string) || 20));
@@ -352,6 +408,12 @@ userRouter.get("/:id", async (req: Request, res: Response) => {
       return res.status(400).json({ error: "Invalid user ID format" });
     }
 
+    // Users may read their own profile; staff may read anyone's
+    const caller = getCaller(req);
+    if (caller.userId !== id && !caller.isStaff) {
+      return res.status(403).json({ error: "Forbidden — you can only view your own profile" });
+    }
+
     const headerUserId = req.headers["x-user-id"] as string | undefined;
     const headerEmail = req.headers["x-user-email"] as string | undefined;
     const headerRole = (req.headers["x-user-role"] as any) || "trainee";
@@ -533,8 +595,17 @@ const createUserSchema = z.object({
 
 // POST /users
 userRouter.post("/", async (req: Request, res: Response) => {
+  const caller = getCaller(req);
+  if (!caller.isUserAdmin) {
+    return res.status(403).json({ error: "Forbidden — insufficient role" });
+  }
+
   const parsed = createUserSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  if (PRIVILEGED_ROLES.includes((parsed.data.role || "").toLowerCase()) && !caller.isFullAdmin) {
+    return res.status(403).json({ error: "Only an admin can create admin or sub-admin accounts" });
+  }
 
   try {
     const cleanEmail = parsed.data.email.toLowerCase().trim();
@@ -582,7 +653,7 @@ userRouter.post("/", async (req: Request, res: Response) => {
     return res.status(201).json(newUser);
   } catch (err: any) {
     console.error("[user-service] POST /users error:", err);
-    return res.status(500).json({ error: err.message || "Failed to create user" });
+    return res.status(500).json({ error: "Failed to create user" });
   }
 });
 
@@ -661,7 +732,7 @@ userRouter.post("/trainers/email", async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error("[trainers/email] error:", err);
-    return res.status(500).json({ error: err.message || "Failed to send email to trainers" });
+    return res.status(500).json({ error: "Failed to send email to trainers" });
   }
 });
 
@@ -670,8 +741,9 @@ userRouter.post("/trainers/email", async (req: Request, res: Response) => {
 // Admin / internal: return minimal profile info for the given user ids.
 // Used by auth-service to check which pending logins belong to real profiles.
 userRouter.post("/lookup-by-ids", async (req: Request, res: Response) => {
-  const role = req.headers["x-user-role"] as string;
-  if (role !== "admin" && role !== "sub_admin") {
+  // Staff only — the same people who may list users (used by auth-service and
+  // the gateway's /api/admin/results; not exposed through the gateway directly)
+  if (!getCaller(req).isStaff) {
     return res.status(403).json({ error: "Forbidden" });
   }
   const parsed = z.object({ ids: z.array(z.string().uuid()).max(1000) }).safeParse(req.body);
@@ -888,6 +960,37 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
     );
     const normalizedHeaderEmail = headerEmail ? headerEmail.toLowerCase() : null;
 
+    // ── Permission check ────────────────────────────────────────────────
+    // admin / sub_admin: any field on any user (with the privileged-role limits below)
+    // self:              profile and ID-document fields only
+    // site assigners:    physicalSiteId on other users only
+    const caller = getCaller(req);
+    const requestedFields = Object.entries(parsed.data)
+      .filter(([, value]) => value !== undefined)
+      .map(([key]) => key);
+
+    if (!caller.isUserAdmin) {
+      let allowed: (field: string) => boolean;
+      if (isSelfRequest) {
+        allowed = (field) => SELF_EDITABLE_FIELDS.has(field);
+      } else if (caller.role && SITE_ASSIGNER_ROLES.includes(caller.role)) {
+        allowed = (field) => field === "physicalSiteId";
+      } else {
+        return res.status(403).json({ error: "Forbidden — you can only edit your own profile" });
+      }
+      const blocked = requestedFields.filter((field) => !allowed(field));
+      if (blocked.length > 0) {
+        return res.status(403).json({ error: `You are not allowed to change: ${blocked.join(", ")}` });
+      }
+    }
+
+    const grantsPrivilegedRole = [parsed.data.role, parsed.data.approvedRole].some(
+      (r) => typeof r === "string" && PRIVILEGED_ROLES.includes(r.toLowerCase())
+    );
+    if (grantsPrivilegedRole && !caller.isFullAdmin) {
+      return res.status(403).json({ error: "Only an admin can grant admin or sub-admin roles" });
+    }
+
     // Resolve actual user-service row ID (handles auth-service vs user-service UUID drift for self requests)
     let resolvedTargetId: string | null = null;
     if (validTargetId) {
@@ -946,6 +1049,18 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
 
     if (!resolvedTargetId) {
       return res.status(404).json({ error: "User not found" });
+    }
+
+    // Only a full admin may edit an admin / sub_admin account (other than their own profile)
+    if (!caller.isFullAdmin && !isSelfRequest) {
+      const [target] = await db
+        .select({ role: users.role })
+        .from(users)
+        .where(eq(users.id, resolvedTargetId))
+        .limit(1);
+      if (target && PRIVILEGED_ROLES.includes(String(target.role).toLowerCase())) {
+        return res.status(403).json({ error: "Only an admin can edit admin or sub-admin accounts" });
+      }
     }
 
     const updateData: any = { ...parsed.data, updatedAt: new Date() };
@@ -1064,13 +1179,36 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
 
 // DELETE /users/:id
 userRouter.delete("/:id", async (req: Request, res: Response) => {
+  const caller = getCaller(req);
+  if (!caller.isUserAdmin) {
+    return res.status(403).json({ error: "Forbidden — insufficient role" });
+  }
   try {
-    await db
+    if (!caller.isFullAdmin) {
+      const [target] = await db
+        .select({ role: users.role })
+        .from(users)
+        .where(eq(users.id, req.params.id))
+        .limit(1);
+      if (target && PRIVILEGED_ROLES.includes(String(target.role).toLowerCase())) {
+        return res.status(403).json({ error: "Only an admin can deactivate admin or sub-admin accounts" });
+      }
+    }
+    const [deactivated] = await db
       .update(users)
       .set({ isActive: false, updatedAt: new Date() })
-      .where(eq(users.id, req.params.id));
+      .where(eq(users.id, req.params.id))
+      .returning({ id: users.id });
+    if (!deactivated) return res.status(404).json({ error: "User not found" });
+
+    // auth-service owns login: without this event the person could keep
+    // logging in. user.updated (not user.deactivated, which marks the
+    // application revoked) so PATCH isActive=true can undo it later.
+    await publishEvent("user.updated", { userId: deactivated.id, isActive: false });
+
     return res.json({ message: "User deactivated" });
   } catch (err) {
+    console.error("Error deactivating user:", err);
     return res.status(500).json({ error: "Failed to deactivate user" });
   }
 });
@@ -1731,7 +1869,7 @@ cohortRouter.get("/:id/groups", async (req: Request, res: Response) => {
     return res.json(groupsWithMembers);
   } catch (err: any) {
     console.error("GET /cohorts/:id/groups error:", err);
-    return res.status(500).json({ error: err?.message || "Failed to fetch groups" });
+    return res.status(500).json({ error: "Failed to fetch groups" });
   }
 });
 

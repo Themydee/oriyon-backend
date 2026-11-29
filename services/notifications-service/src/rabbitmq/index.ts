@@ -15,6 +15,33 @@ interface RegisteredConsumer {
 
 const consumerRegistry: RegisteredConsumer[] = [];
 
+// A failed handler (e.g. the email provider timing out) is retried a few times
+// with a growing delay before the message goes to the dead-letter queue.
+const MAX_HANDLER_RETRIES = 3;
+
+async function retryOrDeadLetter(ch: Channel, queueName: string, routingKey: string, msg: amqplib.ConsumeMessage) {
+  const attempt = Number(msg.properties.headers?.["x-retry-count"] ?? 0);
+  if (attempt >= MAX_HANDLER_RETRIES) {
+    console.error(`[notifications-service][RabbitMQ] ${routingKey} failed ${attempt + 1} times — moving to ${queueName}.dlq`);
+    ch.nack(msg, false, false);
+    return;
+  }
+  const delayMs = 5000 * (attempt + 1);
+  console.warn(`[notifications-service][RabbitMQ] Retrying ${routingKey} in ${delayMs / 1000}s (retry ${attempt + 1}/${MAX_HANDLER_RETRIES})`);
+  await new Promise((r) => setTimeout(r, delayMs));
+  try {
+    ch.sendToQueue(queueName, msg.content, {
+      persistent: true,
+      contentType: msg.properties.contentType || "application/json",
+      headers: { ...(msg.properties.headers || {}), "x-retry-count": attempt + 1 },
+    });
+    ch.ack(msg);
+  } catch (err) {
+    console.error(`[notifications-service][RabbitMQ] Could not requeue ${routingKey}; moving to DLQ:`, err);
+    ch.nack(msg, false, false);
+  }
+}
+
 async function bindAndConsume(
   ch: Channel,
   routingKey: string,
@@ -43,8 +70,7 @@ async function bindAndConsume(
       ch.ack(msg);
     } catch (err) {
       console.error(`[notifications-service][RabbitMQ] Handler error on ${routingKey}:`, err);
-      // Requeue=false sends to dead letter queue
-      ch.nack(msg, false, false);
+      await retryOrDeadLetter(ch, queueName, routingKey, msg);
     }
   });
 

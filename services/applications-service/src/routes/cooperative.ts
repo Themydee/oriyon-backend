@@ -7,6 +7,7 @@ import axios from "axios";
 import { db } from "../index";
 import { cooperativeMembers, applications, cooperatives, cooperativePayments, payments, announcements } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
+import { MOCK_PAYMENTS_ALLOWED } from "../utils/env";
 
 const router = Router();
 
@@ -292,9 +293,13 @@ router.post("/payment/initialize", async (req: Request, res: Response) => {
       })
       .onConflictDoNothing();
 
-    const secretKey = process.env.PAYSTACK_SECRET_KEY || "sk_test_mockkey123";
+    const secretKey = process.env.PAYSTACK_SECRET_KEY || "";
 
-    if (!process.env.PAYSTACK_SECRET_KEY || secretKey === "sk_test_mockkey123") {
+    if (!secretKey) {
+      if (!MOCK_PAYMENTS_ALLOWED) {
+        console.error("[cooperative initialize] Missing PAYSTACK_SECRET_KEY configuration.");
+        return res.status(503).json({ error: "Payment gateway is unavailable. Please try again later." });
+      }
       console.log("[Mock Paystack] Bypassing initialization call...");
       return res.json({
         authorization_url: `${process.env.FRONTEND_URL || "http://localhost:3000"}/cooperative/payment-callback?reference=${reference}`,
@@ -1770,7 +1775,7 @@ router.get("/:id/announcements", async (req: Request, res: Response) => {
     return res.json(list);
   } catch (err: any) {
     console.error("[cooperative] fetch announcements error:", err);
-    return res.status(500).json({ error: err?.message || "Failed to fetch announcements" });
+    return res.status(500).json({ error: "Failed to fetch announcements" });
   }
 });
 

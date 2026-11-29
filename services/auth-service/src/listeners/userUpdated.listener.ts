@@ -1,5 +1,5 @@
 import { db } from "../index";
-import { authUsers } from "../db/schema";
+import { authUsers, refreshTokens } from "../db/schema";
 
 export async function handleUserUpdated(payload: Record<string, unknown>) {
   const { userId, role, assignedState, assignedLga, assignedZone, isActive, blacklistReason } =
@@ -30,6 +30,13 @@ export async function handleUserUpdated(payload: Record<string, unknown>) {
     if (blacklistReason !== undefined) updateData.blacklistReason = blacklistReason;
 
     await db.update(authUsers).set(updateData).where(eq(authUsers.id, userId));
+
+    // Deactivated: end existing sessions now. (Refresh also checks isActive;
+    // this just removes the tokens instead of leaving them until expiry.)
+    if (isActive === false) {
+      await db.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
+    }
+
     console.log(`[auth-service][handleUserUpdated] Synced auth record for ${userId}`);
   } catch (err) {
     console.error("[auth-service][handleUserUpdated] Error:", err);

@@ -6,9 +6,10 @@ import { eq, and, desc, sql } from "drizzle-orm";
 import { db } from "../index";
 import { eventRegistrations } from "../db/schema";
 import { sendEventRegistrationEmail } from "../services/eventEmails";
+import { requireEnv } from "../utils/env";
 
 const router = Router();
-const JWT_SECRET = process.env.JWT_SECRET || "oriyon-secret-key-2026-qa-test";
+const JWT_SECRET = requireEnv("JWT_SECRET");
 
 export const KNOWN_EVENTS: Record<
   string,

@@ -289,7 +289,10 @@ async function fetchLoginActivity(hours: number) {
   if (!base) return { error: "AUTH_SERVICE_URL not configured" };
   try {
     const r = await fetch(`${base}/api/auth/admin/login-activity?hours=${hours}`, {
-      headers: { "x-user-role": "admin" },
+      headers: {
+        "x-user-role": "admin",
+        ...(process.env.INTERNAL_SERVICE_KEY ? { "x-internal-secret": process.env.INTERNAL_SERVICE_KEY } : {}),
+      },
       signal: AbortSignal.timeout(10000),
     });
     if (!r.ok) return { error: `auth-service responded ${r.status}` };

@@ -6,6 +6,7 @@ import multer from "multer";
 import { db } from "../index";
 import { weeks, lessons, progress, physicalSessions, sessionGroups, quizzes, quizAttempts, week12Codes, week12Checkins, practicalCheckins, practicalCodes, exams, examQuestions, examSessions, examAnswers, examViolations, examEligibilityOverrides, platformTutorials, appeals, readings, trainerLessonReports, trainerReportAttachments, trainerReportAuditLogs } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
+import { internalHeaders } from "../middleware/internalAuth";
 import {
   MAX_ATTACHMENT_BYTES,
   getCloudinaryConfig,
@@ -109,6 +110,16 @@ function getRequestActor(req: Request): { userId: string | null; role: string | 
   return { userId: null, role: headerRole };
 }
 
+// Staff may act on anyone's records; everyone else only on their own.
+function isSelfOrStaff(req: Request, ownerId: string | null | undefined): boolean {
+  if (isStaffRole(req)) return true;
+  const actor = getRequestActor(req);
+  return Boolean(actor.userId && ownerId && actor.userId === ownerId);
+}
+
+const staffOnly = (res: Response) =>
+  res.status(403).json({ error: "Forbidden — trainer or admin role required" });
+
 
 export const weeksRouter = Router();
 export const lessonsRouter = Router();
@@ -139,13 +150,14 @@ function getRequestUserEmail(req: Request): string | undefined {
   const headerEmail = (req.headers["x-user-email"] as string | undefined)?.trim();
   if (headerEmail) return headerEmail;
   const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith("Bearer ")) {
+  if (authHeader?.startsWith("Bearer ") && process.env.JWT_SECRET) {
     try {
       const token = authHeader.split(" ")[1];
-      const payload = jwt.decode(token) as { email?: string } | null;
+      // verify, not decode: an unverified token can claim any email
+      const payload = jwt.verify(token, process.env.JWT_SECRET) as { email?: string };
       if (payload?.email) return payload.email.trim();
     } catch {
-      // ignore
+      // invalid or expired token — no email
     }
   }
   return undefined;
@@ -153,7 +165,7 @@ function getRequestUserEmail(req: Request): string | undefined {
 
 export async function fetchUser(userId: string, fallbackEmail?: string): Promise<UserRecord | null> {
   try {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...internalHeaders() };
     if (userId) headers["x-user-id"] = userId;
     if (fallbackEmail) headers["x-user-email"] = fallbackEmail;
     const res = await fetch(`${process.env.USER_SERVICE_URL}/users/${userId}`, { headers });
@@ -933,6 +945,7 @@ function sanitizeMediaUrl(url?: string | null): string | null {
 
 // POST /lms/lessons
 lessonsRouter.post("/", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     weekId: z.string().uuid(),
     title: z.string().min(1),
@@ -966,6 +979,7 @@ lessonsRouter.post("/", async (req: Request, res: Response) => {
 
 // PATCH /lms/lessons/:id
 lessonsRouter.patch("/:id", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     weekId: z.string().uuid().optional(),
     title: z.string().min(1).optional(),
@@ -1024,6 +1038,11 @@ progressRouter.post("/", async (req: Request, res: Response) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   const { userId, lessonId, weekId, cohortId } = parsed.data;
+
+  // Trainees may only mark their own lessons complete
+  if (!isSelfOrStaff(req, userId)) {
+    return res.status(403).json({ error: "You can only record progress for your own account" });
+  }
 
   try {
     const [existing] = await db
@@ -1280,6 +1299,7 @@ sessionsRouter.get("/:id", async (req: Request, res: Response) => {
 
 // POST /lms/sessions
 sessionsRouter.post("/", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     cohortId: z.string().uuid(),
     weekId: z.string().uuid().optional(),   // optional — general sessions have no week
@@ -1312,6 +1332,7 @@ sessionsRouter.post("/", async (req: Request, res: Response) => {
 
 // PATCH /lms/sessions/:id
 sessionsRouter.patch("/:id", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     weekId: z.string().uuid().optional().nullable(),
     title: z.string().optional(),
@@ -1346,6 +1367,7 @@ sessionsRouter.patch("/:id", async (req: Request, res: Response) => {
 
 // POST /lms/sessions/:id/assign
 sessionsRouter.post("/:id/assign", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const { userIds } = req.body as { userIds: string[] };
   if (!Array.isArray(userIds) || userIds.length === 0) {
     return res.status(400).json({ error: "userIds array required" });
@@ -1556,6 +1578,7 @@ quizzesRouter.get("/:id", async (req: Request, res: Response, next: NextFunction
 
 // POST /lms/quizzes
 quizzesRouter.post("/", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     weekId: z.string().uuid(),
     cohortId: z.string().uuid(),
@@ -1583,6 +1606,7 @@ quizzesRouter.post("/", async (req: Request, res: Response) => {
 
 // PATCH /lms/quizzes/:id
 quizzesRouter.patch("/:id", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   try {
     const [updated] = await db
       .update(quizzes)
@@ -1974,7 +1998,7 @@ week12Router.post("/admin/checkin", async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     console.error("[week12Router.post /admin/checkin] error:", err?.message || err, err);
-    return res.status(500).json({ error: "Failed to manually check in trainee", details: err?.message });
+    return res.status(500).json({ error: "Failed to manually check in trainee" });
   }
 });
 
@@ -3516,6 +3540,7 @@ examsRouter.get("/:id", async (req: Request, res: Response) => {
  
 // POST /lms/exams — admin creates exam
 examsRouter.post("/", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     cohortId: z.string().uuid(),
     title: z.string().min(1),
@@ -3547,6 +3572,7 @@ examsRouter.post("/", async (req: Request, res: Response) => {
  
 // PATCH /lms/exams/:id — admin updates/publishes exam
 examsRouter.patch("/:id", async (req: Request, res: Response) => {
+  if (!isStaffRole(req)) return staffOnly(res);
   const schema = z.object({
     title: z.string().min(1).optional(),
     description: z.string().optional(),
@@ -3996,6 +4022,9 @@ examsRouter.patch(
         .limit(1);
  
       if (!session) return res.status(404).json({ error: "Session not found" });
+      if (!isSelfOrStaff(req, session.userId)) {
+        return res.status(403).json({ error: "This exam session belongs to another user" });
+      }
  
       if (session.status !== "in_progress") {
         return res
@@ -4078,6 +4107,9 @@ examsRouter.post(
         .limit(1);
  
       if (!session) return res.status(404).json({ error: "Session not found" });
+      if (!isSelfOrStaff(req, session.userId)) {
+        return res.status(403).json({ error: "This exam session belongs to another user" });
+      }
  
       if (session.status !== "in_progress") {
         return res
@@ -4185,6 +4217,9 @@ examsRouter.post(
         .limit(1);
  
       if (!session) return res.status(404).json({ error: "Session not found" });
+      if (!isSelfOrStaff(req, session.userId)) {
+        return res.status(403).json({ error: "This exam session belongs to another user" });
+      }
       if (session.status !== "in_progress") {
         return res.json({ message: "Session already closed" });
       }
@@ -4281,6 +4316,9 @@ examsRouter.get(
         .limit(1);
  
       if (!session) return res.status(404).json({ error: "Session not found" });
+      if (!isSelfOrStaff(req, session.userId)) {
+        return res.status(403).json({ error: "This exam session belongs to another user" });
+      }
  
       if (session.status === "in_progress") {
         return res.status(403).json({ error: "Exam not yet submitted" });

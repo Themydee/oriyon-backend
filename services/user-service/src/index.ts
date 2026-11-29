@@ -13,9 +13,13 @@ import { ticketsRouter } from "./routes/tickets";
 import { chatRouter } from "./routes/chat";
 import { users, cohorts, cohortMembers, groupMembers } from "./db/schema";
 import { eq, and, sql } from "drizzle-orm";
+import { requireInternalSecret } from "./middleware/internalAuth";
+import { registerHealthCheck, installCrashHandlers } from "./health";
 
 const app = express();
-const PORT = process.env.PORT || 3002;
+const PORT = Number(process.env.PORT) || 3002;
+// Set HOST=127.0.0.1 on a single server (EC2/PM2) so only the gateway can reach this port.
+const HOST = process.env.HOST || "0.0.0.0";
 
 // ─────────────────────────────────────────────
 // DATABASE
@@ -42,9 +46,10 @@ app.use(express.urlencoded({ limit: "50mb", extended: true }));
 // ─────────────────────────────────────────────
 // ROUTES
 // ─────────────────────────────────────────────
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "user-service" });
-});
+installCrashHandlers("user-service");
+registerHealthCheck(app, "user-service", queryClient);
+
+app.use(requireInternalSecret("user-service"));
 
 app.use("/users", idDocumentRouter);
 app.use("/users", userRouter);
@@ -379,8 +384,8 @@ async function bootstrap() {
     console.error("[user-service] Auto-migration error (non-fatal):", migErr);
   }
 
-  app.listen(PORT, () => {
-    console.log(`[user-service] Running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[user-service] Running on ${HOST}:${PORT}`);
 
     if (process.env.RABBITMQ_URL) {
       connectRabbitMQ(process.env.RABBITMQ_URL)

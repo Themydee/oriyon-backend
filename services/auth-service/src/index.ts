@@ -10,9 +10,13 @@ import authRouter from "./routes/auth";
 import { handleUserCreated } from "./listeners/userCreated.listener";
 import { handleUserDeactivated } from "./listeners/userDeactivated.listener";
 import { handleUserUpdated } from "./listeners/userUpdated.listener";
+import { requireInternalSecret } from "./middleware/internalAuth";
+import { registerHealthCheck, installCrashHandlers } from "./health";
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT) || 3001;
+// Set HOST=127.0.0.1 on a single server (EC2/PM2) so only the gateway can reach this port.
+const HOST = process.env.HOST || "0.0.0.0";
 
 // ─────────────────────────────────────────────
 // DATABASE
@@ -74,9 +78,10 @@ app.use(express.json());
 // ─────────────────────────────────────────────
 // ROUTES
 // ─────────────────────────────────────────────
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "auth-service" });
-});
+installCrashHandlers("auth-service");
+registerHealthCheck(app, "auth-service", queryClient);
+
+app.use(requireInternalSecret("auth-service"));
 
 app.use("/auth", authRouter);
 app.use("/api/auth", authRouter);
@@ -85,8 +90,8 @@ app.use("/api/auth", authRouter);
 // START
 // ─────────────────────────────────────────────
 async function bootstrap() {
-  app.listen(PORT, () => {
-    console.log(`[auth-service] Running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[auth-service] Running on ${HOST}:${PORT}`);
 
     if (process.env.RABBITMQ_URL) {
       connectRabbitMQ(process.env.RABBITMQ_URL)

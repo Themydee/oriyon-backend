@@ -24,8 +24,12 @@ import workshopsRouter from "./routes/workshops";
 import eventsRouter from "./routes/events";
 import paymentsRouter, { reconcilePendingPayments } from "./routes/payments";
 import fundingDeskRouter from "./routes/fundingDesk";
+import { requireInternalSecret } from "./middleware/internalAuth";
+import { registerHealthCheck, installCrashHandlers } from "./health";
 const app = express();
-const PORT = process.env.PORT || 3004;
+const PORT = Number(process.env.PORT) || 3004;
+// Set HOST=127.0.0.1 on a single server (EC2/PM2) so only the gateway can reach this port.
+const HOST = process.env.HOST || "0.0.0.0";
 
 app.use(helmet());
 app.use(cors());
@@ -40,9 +44,10 @@ app.use(
 );
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "applications-service" });
-});
+installCrashHandlers("applications-service");
+registerHealthCheck(app, "applications-service", queryClient);
+
+app.use(requireInternalSecret("applications-service"));
 
 app.use("/applications", applicationsRouter);
 app.use("/api/applications", applicationsRouter); 
@@ -539,8 +544,8 @@ export async function ensureDbColumnsExist() {
 }
 
 async function bootstrap() {
-  app.listen(PORT, () => {
-    console.log(`[applications-service] Running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[applications-service] Running on ${HOST}:${PORT}`);
 
     ensureDbColumnsExist().catch(err => console.error("[applications-service] DB schema init error:", err));
 

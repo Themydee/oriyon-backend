@@ -9,9 +9,13 @@ import { connectRabbitMQ, consumeEvent } from "./rabbitmq";
 import { contactRouter, newsletterRouter } from "./routes/notifications";
 import { blogRouter } from "./routes/blog";
 import { sendEmail, templates } from "./email";
+import { requireInternalSecret } from "./middleware/internalAuth";
+import { registerHealthCheck, installCrashHandlers } from "./health";
 
 const app = express();
-const PORT = process.env.PORT || 3005;
+const PORT = Number(process.env.PORT) || 3005;
+// Set HOST=127.0.0.1 on a single server (EC2/PM2) so only the gateway can reach this port.
+const HOST = process.env.HOST || "0.0.0.0";
 
 const queryClient = postgres(process.env.DATABASE_URL!, {
   max: 30,
@@ -29,9 +33,10 @@ app.use(cors());
 app.use(morgan("dev"));
 app.use(express.json());
 
-app.get("/health", (_req, res) => {
-  res.json({ status: "ok", service: "notifications-service" });
-});
+installCrashHandlers("notifications-service");
+registerHealthCheck(app, "notifications-service", queryClient);
+
+app.use(requireInternalSecret("notifications-service"));
 
 app.use("/contact", contactRouter);
 app.use("/newsletter", newsletterRouter);
@@ -364,8 +369,8 @@ async function setupConsumers() {
 }
 
 async function bootstrap() {
-  app.listen(PORT, () => {
-    console.log(`[notifications-service] Running on port ${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`[notifications-service] Running on ${HOST}:${PORT}`);
 
     if (process.env.RABBITMQ_URL) {
       connectRabbitMQ(process.env.RABBITMQ_URL)

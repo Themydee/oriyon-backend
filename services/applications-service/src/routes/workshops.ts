@@ -21,11 +21,13 @@ import {
   sendRegistrationConfirmationEmail,
   sendWaitlistConfirmationEmail,
 } from "../services/workshopEmails";
+import { requireEnv, MOCK_PAYMENTS_ALLOWED } from "../utils/env";
 
 const router = Router();
-const JWT_SECRET = process.env.JWT_SECRET || "oriyon-secret-key-2026-qa-test";
+const JWT_SECRET = requireEnv("JWT_SECRET");
 const FRONTEND_URL = (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/$/, "");
-const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || "sk_test_f9e5be53d3b65af77fc8a7ab5d829e11dbd2e831";
+// No fallback: without a key, payments run in mock mode (development only) or are refused.
+const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || "";
 
 export interface WorkshopSessionPayload {
   sub: string; // normalized email
@@ -755,7 +757,7 @@ router.post("/:slug/registrations/:id/payments", requireWorkshopSession, async (
     // Check if test bypass is configured or mock secret key
     const isMock = !PAYSTACK_SECRET_KEY || PAYSTACK_SECRET_KEY.includes("mockkey");
     if (isMock) {
-      if (process.env.NODE_ENV === "production") {
+      if (!MOCK_PAYMENTS_ALLOWED) {
         return res.status(503).json({ error: "Payment gateway is unavailable in production without valid credentials." });
       }
       console.log("[Mock Paystack] Bypassing initialization, returning direct callback URL");
@@ -924,7 +926,7 @@ router.post("/:slug/payments/verify", async (req: Request, res: Response) => {
     let paystackData: any;
 
     if (isMock) {
-      if (process.env.NODE_ENV === "production") {
+      if (!MOCK_PAYMENTS_ALLOWED) {
         return res.status(503).json({ error: "Payment verification unavailable in production without valid credentials." });
       }
       console.log("[Mock Paystack] Auto-approving verify API call");
@@ -1069,6 +1071,11 @@ router.post("/:slug/payments/verify", async (req: Request, res: Response) => {
 // Secure, idempotent Paystack webhook processing
 // ─────────────────────────────────────────────
 export async function handlePaystackWebhook(req: Request, res: Response) {
+  // An empty HMAC key would let anyone compute a valid signature
+  if (!PAYSTACK_SECRET_KEY) {
+    console.error("[Workshop Webhook] PAYSTACK_SECRET_KEY is not configured — rejecting webhook.");
+    return res.status(503).json({ error: "Webhook processing is not configured." });
+  }
   const signature = req.headers["x-paystack-signature"] as string;
   if (!signature) {
     return res.status(401).json({ error: "Missing Paystack signature header." });

@@ -8,6 +8,16 @@ import { sendEmail, templates } from "../email";
 export const contactRouter = Router();
 export const newsletterRouter = Router();
 
+// Contact form text is user input: escape it before putting it in an HTML email.
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // ─────────────────────────────────────────────
 // CONTACT
 // ─────────────────────────────────────────────
@@ -29,19 +39,20 @@ contactRouter.post("/", async (req: Request, res: Response) => {
 
   try {
     // Send confirmation to the sender
-    const tpl = templates.contactReceived(firstName);
+    // Escaped: this email goes to whatever address was typed into the form
+    const tpl = templates.contactReceived(escapeHtml(firstName));
     await sendEmail({ to: email, ...tpl });
 
     // Forward the message to Oriyon's inbox
     await sendEmail({
       to: process.env.EMAIL_FROM!,
-      subject: `New contact message from ${firstName} ${lastName}`,
+      subject: `New contact message from ${firstName} ${lastName}`.replace(/[\r\n]+/g, " ").slice(0, 200),
       html: `
-        <p><strong>Name:</strong> ${firstName} ${lastName}</p>
-        <p><strong>Email:</strong> ${email}</p>
-        <p><strong>Phone:</strong> ${phone}</p>
+        <p><strong>Name:</strong> ${escapeHtml(firstName)} ${escapeHtml(lastName)}</p>
+        <p><strong>Email:</strong> ${escapeHtml(email)}</p>
+        <p><strong>Phone:</strong> ${escapeHtml(phone)}</p>
         <p><strong>Message:</strong></p>
-        <p>${message}</p>
+        <p style="white-space: pre-wrap;">${escapeHtml(message)}</p>
       `,
     });
 
