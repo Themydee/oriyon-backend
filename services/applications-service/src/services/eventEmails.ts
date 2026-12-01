@@ -1,5 +1,6 @@
 import axios from "axios";
 import { publishEvent } from "../rabbitmq";
+import { USE_SMTP, sendViaSmtp } from "./smtpMailer";
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const FROM = process.env.EMAIL_FROM || "no-reply@oriyoninternational.com";
@@ -55,6 +56,15 @@ function baseLayout(content: string) {
 }
 
 export async function sendEmailDirect(to: string, subject: string, html: string): Promise<boolean> {
+  if (USE_SMTP) {
+    try {
+      await sendViaSmtp(FROM, to, subject, html);
+      return true;
+    } catch (err: any) {
+      console.warn(`[Event Email] SMTP delivery failed for ${to}:`, err?.response || err?.message);
+      return false;
+    }
+  }
   if (RESEND_API_KEY && RESEND_API_KEY !== "mock" && !RESEND_API_KEY.includes("placeholder")) {
     try {
       await axios.post(

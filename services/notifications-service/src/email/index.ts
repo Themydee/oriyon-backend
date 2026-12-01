@@ -1,8 +1,38 @@
 import { Resend } from "resend";
+import nodemailer, { Transporter } from "nodemailer";
 
-const resend = new Resend(process.env.RESEND_API_KEY!);
 const FROM = process.env.EMAIL_FROM || "no-reply@oriyoninternational.com";
+const REPLY_TO = process.env.EMAIL_REPLY_TO || undefined;
 const DEFAULT_BASE_URL = (process.env.FRONTEND_URL || "https://oriyon.themydee.com").replace(/\/$/, "");
+
+// EMAIL_PROVIDER=smtp sends through an SMTP account (e.g. Gmail with an App
+// Password: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS). Anything else uses
+// Resend (RESEND_API_KEY). Switching back is a one-line .env change.
+const USE_SMTP = (process.env.EMAIL_PROVIDER || "").toLowerCase() === "smtp";
+const PROVIDER_LABEL = USE_SMTP ? "SMTP" : "Resend API";
+
+let resendClient: Resend | null = null;
+let smtpTransport: Transporter | null = null;
+
+function getResend(): Resend {
+  if (!resendClient) resendClient = new Resend(process.env.RESEND_API_KEY!);
+  return resendClient;
+}
+
+function getSmtp(): Transporter {
+  if (!smtpTransport) {
+    const port = Number(process.env.SMTP_PORT || 465);
+    smtpTransport = nodemailer.createTransport({
+      host: process.env.SMTP_HOST || "smtp.gmail.com",
+      port,
+      secure: port === 465,
+      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    });
+  }
+  return smtpTransport;
+}
+
+console.log(`[notifications] Email provider: ${USE_SMTP ? `SMTP (${process.env.SMTP_HOST || "smtp.gmail.com"})` : "Resend"}`);
 
 interface SendEmailOptions {
   to: string;
@@ -12,6 +42,24 @@ interface SendEmailOptions {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Returns Resend's { data, error } shape for both providers so the retry
+// logic below stays the same.
+async function deliver(
+  to: string,
+  subject: string,
+  html: string,
+): Promise<{ data?: unknown; error?: { name: string; message: string } | null }> {
+  if (!USE_SMTP) {
+    return getResend().emails.send({ from: FROM, to, subject, html, ...(REPLY_TO ? { reply_to: REPLY_TO } : {}) });
+  }
+  try {
+    const info = await getSmtp().sendMail({ from: FROM, to, subject, html, ...(REPLY_TO ? { replyTo: REPLY_TO } : {}) });
+    return { data: { id: info.messageId }, error: null };
+  } catch (err: any) {
+    return { error: { name: "smtp_error", message: String(err?.response || err?.message || err) } };
+  }
+}
+
 export async function sendEmail(
   { to, subject, html }: SendEmailOptions,
   attempt = 1
@@ -19,7 +67,7 @@ export async function sendEmail(
   const MAX_ATTEMPTS = 4;
 
   try {
-    const result = await resend.emails.send({ from: FROM, to, subject, html });
+    const result = await deliver(to, subject, html);
 
     if (result.error) {
       // Retry on rate limit specifically
@@ -32,8 +80,8 @@ export async function sendEmail(
         return sendEmail({ to, subject, html }, attempt + 1);
       }
 
-      console.error(`[notifications] Resend API error for ${to}:`, result.error);
-      throw new Error(`Resend API Error: ${result.error.message}`);
+      console.error(`[notifications] ${PROVIDER_LABEL} error for ${to}:`, result.error);
+      throw new Error(`${PROVIDER_LABEL} Error: ${result.error.message}`);
     }
 
     console.log(`[notifications] Email sent to ${to} — subject: "${subject}"`);
