@@ -4,6 +4,16 @@ import { z } from "zod";
 import { db } from "../index";
 import { subscribers } from "../db/schema";
 import { sendEmail, templates } from "../email";
+import {
+  contactSchema,
+  contactFieldErrors,
+  verifyTurnstile,
+  isDuplicateSubmission,
+  rememberSubmission,
+  forgetSubmission,
+  contactHourlyCapReached,
+  recordAcceptedContact,
+} from "./contactProtection";
 
 export const contactRouter = Router();
 export const newsletterRouter = Router();
@@ -22,20 +32,53 @@ function escapeHtml(value: string): string {
 // CONTACT
 // ─────────────────────────────────────────────
 
+// The same reply a real submission gets, so bots can't tell they were dropped.
+const CONTACT_SUCCESS = { message: "Message sent successfully" };
+
 // POST /contact
+// Checks run in this order and every one happens before any email is sent:
+// honeypot → field validation → Turnstile → duplicate → hourly cap.
 contactRouter.post("/", async (req: Request, res: Response) => {
-  const schema = z.object({
-    firstName: z.string().min(1),
-    lastName: z.string().min(1),
-    phone: z.string().min(7),
-    email: z.string().email(),
-    message: z.string().min(10),
-  });
+  const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
 
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  // Honeypot: a hidden field people never see or fill in.
+  if (typeof body.website === "string" && body.website.trim() !== "") {
+    console.warn("[contact] Dropped submission: honeypot filled");
+    return res.json(CONTACT_SUCCESS);
+  }
 
-  const { firstName, lastName, email, phone, message } = parsed.data;
+  const parsed = contactSchema.safeParse(body);
+  if (!parsed.success) {
+    const fieldErrors = contactFieldErrors(parsed.error);
+    return res.status(400).json({ error: Object.values(fieldErrors)[0] || "Invalid submission", fieldErrors });
+  }
+
+  const turnstile = await verifyTurnstile(body.turnstileToken);
+  if (!turnstile.ok) {
+    if (turnstile.reason === "unavailable") {
+      return res.status(503).json({ error: "We could not verify your submission right now. Please try again in a few minutes." });
+    }
+    console.warn(`[contact] Rejected submission: Turnstile ${turnstile.reason}${turnstile.codes?.length ? ` (${turnstile.codes.join(",")})` : ""}`);
+    return res.status(400).json({ error: "Security check failed. Please complete the verification and try again.", code: "turnstile" });
+  }
+
+  const submission = parsed.data;
+
+  if (isDuplicateSubmission(submission)) {
+    console.warn("[contact] Dropped submission: duplicate of a message accepted in the last 24 hours");
+    return res.json(CONTACT_SUCCESS);
+  }
+
+  if (contactHourlyCapReached()) {
+    console.warn("[contact] Rejected submission: hourly contact cap reached");
+    return res.status(429).json({ error: "We are receiving a lot of messages right now. Please try again later or email info@oriyoninternational.com." });
+  }
+
+  // Claim it before sending so a double-click can't send the same message twice.
+  rememberSubmission(submission);
+  recordAcceptedContact();
+
+  const { firstName, lastName, email, phone, message } = submission;
 
   try {
     // Send confirmation to the sender
@@ -45,7 +88,7 @@ contactRouter.post("/", async (req: Request, res: Response) => {
 
     // Forward the message to Oriyon's inbox
     await sendEmail({
-      to: process.env.EMAIL_FROM!,
+      to: process.env.CONTACT_NOTIFY_TO || process.env.EMAIL_FROM!,
       subject: `New contact message from ${firstName} ${lastName}`.replace(/[\r\n]+/g, " ").slice(0, 200),
       html: `
         <p><strong>Name:</strong> ${escapeHtml(firstName)} ${escapeHtml(lastName)}</p>
@@ -56,8 +99,9 @@ contactRouter.post("/", async (req: Request, res: Response) => {
       `,
     });
 
-    return res.json({ message: "Message sent successfully" });
+    return res.json(CONTACT_SUCCESS);
   } catch {
+    forgetSubmission(submission);
     return res.status(500).json({ error: "Failed to send message" });
   }
 });

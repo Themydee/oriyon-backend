@@ -496,7 +496,7 @@ router.post("/auto-shortlist-existing", async (_req: Request, res: Response) => 
 // ─────────────────────────────────────────────
 router.get("/", async (req: Request, res: Response) => {
   try {
-    const { page, limit, status, search, cohortId } = req.query;
+    const { page, limit, status, search, cohortId, site } = req.query;
 
     const p = Math.max(1, parseInt(String(page || 1), 10) || 1);
     const l = Math.min(200, Math.max(1, parseInt(String(limit || 50), 10) || 50));
@@ -506,6 +506,23 @@ router.get("/", async (req: Request, res: Response) => {
 
     if (cohortId && cohortId !== "all") {
       conditionsBase.push(eq(applications.cohortId, String(cohortId)));
+    }
+
+    // ?site= training site picked on /apply: "unassigned", or a comma-separated
+    // list of values the site may be stored under (id, name, code), case-insensitive.
+    if (typeof site === "string" && site.trim() && site !== "all") {
+      if (site === "unassigned") {
+        conditionsBase.push(sql`(${applications.trainingSiteId} IS NULL OR TRIM(${applications.trainingSiteId}) = '')`);
+      } else {
+        const siteValues = site
+          .split(",")
+          .map((v) => v.trim().toLowerCase())
+          .filter((v) => v && v.length <= 100)
+          .slice(0, 10);
+        if (siteValues.length) {
+          conditionsBase.push(inArray(sql`LOWER(TRIM(${applications.trainingSiteId}))`, siteValues));
+        }
+      }
     }
 
     if (search) {

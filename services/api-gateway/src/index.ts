@@ -9,6 +9,7 @@ import swaggerUi from "swagger-ui-express";
 import { swaggerSpec } from "./swagger";
 import { authenticate, optionalAuthenticate, requireRole, requireSelfOrRole } from "./middleware/auth";
 import { requestMetrics, monitoringRouter } from "./monitoring";
+import { resolveClientIp, isInternalAddress } from "./clientIp";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -186,6 +187,32 @@ const publicFormLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many requests. Please wait a few minutes and try again." },
+});
+
+// Contact form — 3 messages per 10 minutes per visitor (CONTACT_RATE_LIMIT_MAX
+// overrides the 3). Keyed on the real visitor IP from clientIp.ts, because
+// website requests reach the gateway through the Next.js rewrite (and Nginx /
+// Cloudflare if present), so the connecting address is a proxy, not the visitor.
+let warnedNoClientIp = false;
+const contactLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: Math.max(1, Number(process.env.CONTACT_RATE_LIMIT_MAX) || 3),
+  standardHeaders: true,
+  legacyHeaders: false,
+  // We work out the IP ourselves; the library's trust-proxy checks don't apply.
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => {
+    const ip = resolveClientIp(req);
+    if (isInternalAddress(ip) && !warnedNoClientIp) {
+      warnedNoClientIp = true;
+      console.warn(
+        `[api-gateway] Contact limiter could not find the visitor IP (got ${ip}). ` +
+          "A proxy in front of the gateway is not forwarding X-Forwarded-For, so all visitors share one limit.",
+      );
+    }
+    return `contact:${ip}`;
+  },
+  message: { error: "You have sent several messages recently. Please wait 10 minutes and try again." },
 });
 
 // 3. Public Form / Submission Limiter — 30 submissions per 15 minutes per IP
@@ -985,6 +1012,7 @@ app.get(
 app.post(
   "/api/contact",
   publicFormLimiter,
+  contactLimiter,
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: NOTIFICATIONS_SERVICE_URL,

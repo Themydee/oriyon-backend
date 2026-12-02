@@ -195,8 +195,22 @@ function normalizeUserRow(user: any) {
   };
 }
 
+// ?site= filter for the admin Users page: "unassigned", or a comma-separated
+// list of values a site may be stored under (its id, name and code — see the
+// frontend's lib/sitesData.ts), matched case-insensitively.
+function parseSiteFilter(raw: unknown): { unassigned: true } | { values: string[] } | null {
+  if (typeof raw !== "string" || !raw.trim() || raw === "all") return null;
+  if (raw === "unassigned") return { unassigned: true };
+  const values = raw
+    .split(",")
+    .map((v) => v.trim().toLowerCase())
+    .filter((v) => v && v.length <= 100)
+    .slice(0, 10);
+  return values.length ? { values } : null;
+}
+
 // GET /users
-// Supports: ?page=1&limit=50&search=john&role=trainee
+// Supports: ?page=1&limit=50&search=john&role=trainee&site=napri-shika
 userRouter.get("/", async (req: Request, res: Response) => {
   if (!getCaller(req).isStaff) {
     return res.status(403).json({ error: "Forbidden — insufficient role" });
@@ -207,6 +221,7 @@ userRouter.get("/", async (req: Request, res: Response) => {
     const offset = (page - 1) * limit;
     const search = (req.query.search as string) || "";
     const roleFilter = req.query.role as string | undefined;
+    const siteFilter = parseSiteFilter(req.query.site);
 
     // Build where conditions
     const conditions = [];
@@ -240,6 +255,14 @@ userRouter.get("/", async (req: Request, res: Response) => {
       } else {
         conditions.push(eq(users.role, roleFilter as any));
       }
+    }
+
+    if (siteFilter) {
+      conditions.push(
+        "unassigned" in siteFilter
+          ? sql`(${users.physicalSiteId} IS NULL OR TRIM(${users.physicalSiteId}) = '')`
+          : inArray(sql`LOWER(TRIM(${users.physicalSiteId}))`, siteFilter.values)
+      );
     }
 
     const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
@@ -313,6 +336,13 @@ userRouter.get("/", async (req: Request, res: Response) => {
         }
         if (roleFilter && roleFilter !== "all") {
           conditions.push(sql`role = ${roleFilter}`);
+        }
+        if (siteFilter) {
+          conditions.push(
+            "unassigned" in siteFilter
+              ? sql`(physical_site_id IS NULL OR TRIM(physical_site_id) = '')`
+              : sql`LOWER(TRIM(physical_site_id)) IN (${sql.join(siteFilter.values.map((v) => sql`${v}`), sql`, `)})`
+          );
         }
 
         const whereSql = conditions.length > 0 ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
