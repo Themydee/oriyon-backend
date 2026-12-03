@@ -38,6 +38,9 @@
     idFilename: varchar("id_filename", { length: 255 }),
     idMimeType: varchar("id_mime_type", { length: 100 }),
     idUploadedAt: timestamp("id_uploaded_at"),
+    // Private upload in application_id_documents (created at startup in index.ts).
+    // New applications use this; id_document_url is only for older records.
+    idDocumentId: uuid("id_document_id"),
     kycStatus: varchar("kyc_status", { length: 50 }).default("pending"),
     kycRejectionReason: text("kyc_rejection_reason"),
     businessName: varchar("business_name", { length: 150 }),

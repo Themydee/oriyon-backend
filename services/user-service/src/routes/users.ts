@@ -6,6 +6,7 @@ import { db } from "../index";
 import { users, cohorts, cohortMembers, groups, groupMembers, groupTrainers } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
 import { getClientFrontendUrl } from "../utils/urlHelper";
+import { prepareIdDocumentPayload, IdDocumentError } from "../utils/idDocumentPayload";
 import {
   resolveTargetCohort,
   findPreviousCohort,
@@ -209,8 +210,12 @@ function normalizeUserRow(user: any) {
     specialization: user.specialization || null,
     idType,
     id_type: idType,
-    idDocument,
-    idDocumentUrl: idDocument,
+    // The ID file itself is never sent with a profile; admins download it from
+    // GET /users/:id/id-document (admin-only, see id-document.ts).
+    idDocument: null,
+    idDocumentUrl: null,
+    // List queries don't load the file, so fall back to its upload details.
+    hasIdDocument: Boolean(idDocument) || Boolean(idUploadedAt && idFilename),
     idFilename,
     id_filename: idFilename,
     idMimeType,
@@ -1204,12 +1209,28 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
     }
 
     // Populate ID document fields if ID document string or type is provided
+    // The file goes through the same checks as PATCH /:id/id-document; its type
+    // and filename come from the checked file, never from the request.
     const docVal = parsed.data.idDocument || parsed.data.idDocumentUrl;
+    delete updateData.idDocument;
+    delete updateData.idFilename;
+    delete updateData.idMimeType;
+    if (docVal) {
+      try {
+        const prepared = await prepareIdDocumentPayload(docVal);
+        updateData.idDocument = prepared.dataUri;
+        updateData.idFilename = prepared.filename;
+        updateData.idMimeType = prepared.mimeType;
+      } catch (docErr: any) {
+        if (docErr instanceof IdDocumentError) {
+          return res.status(docErr.status).json({ error: docErr.message });
+        }
+        console.error("[users] PATCH id document check error:", docErr?.message || docErr);
+        return res.status(400).json({ error: "The ID document could not be read. Please choose the file again." });
+      }
+    }
     if (docVal || parsed.data.idType) {
-      if (docVal) updateData.idDocument = docVal;
       if (parsed.data.idType) updateData.idType = parsed.data.idType;
-      if (parsed.data.idFilename) updateData.idFilename = parsed.data.idFilename;
-      if (parsed.data.idMimeType) updateData.idMimeType = parsed.data.idMimeType;
       updateData.idUploadedAt = new Date();
       updateData.kycStatus = "pending";
     }

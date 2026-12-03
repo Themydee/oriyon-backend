@@ -24,6 +24,8 @@ import workshopsRouter from "./routes/workshops";
 import eventsRouter from "./routes/events";
 import paymentsRouter, { reconcilePendingPayments } from "./routes/payments";
 import fundingDeskRouter from "./routes/fundingDesk";
+import idDocumentsRouter from "./routes/idDocuments";
+import { deleteUnattachedIdDocuments } from "./services/idDocuments";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
 const app = express();
@@ -49,6 +51,9 @@ registerHealthCheck(app, "applications-service", queryClient);
 
 app.use(requireInternalSecret("applications-service"));
 
+// ID document upload/view routes go first so "/id-document" is not read as an application id.
+app.use("/applications", idDocumentsRouter);
+app.use("/api/applications", idDocumentsRouter);
 app.use("/applications", applicationsRouter);
 app.use("/api/applications", applicationsRouter); 
 app.use("/api/cooperative", cooperativeRouter);
@@ -521,6 +526,29 @@ export async function ensureDbColumnsExist() {
         timestamp TIMESTAMP NOT NULL DEFAULT now()
       );
 
+      -- Private Government ID storage (U1). See services/idDocuments.ts.
+      CREATE TABLE IF NOT EXISTS application_id_documents (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID,
+        data BYTEA NOT NULL,
+        mime_type VARCHAR(50) NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        sha256 VARCHAR(64) NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT now(),
+        attached_at TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_app_id_documents_application ON application_id_documents (application_id);
+      CREATE INDEX IF NOT EXISTS idx_app_id_documents_unattached ON application_id_documents (created_at) WHERE application_id IS NULL;
+      CREATE TABLE IF NOT EXISTS id_document_access_log (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        document_id UUID NOT NULL,
+        application_id UUID NOT NULL,
+        accessed_by VARCHAR(100),
+        accessed_role VARCHAR(50),
+        accessed_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_id_document_access_log_application ON id_document_access_log (application_id);
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS id_document_id UUID;
 
     `);
 
@@ -570,6 +598,14 @@ async function bootstrap() {
         console.error("[Auto-Shortlist Scheduler Error]:", err);
       });
     }, TEN_MINUTES);
+
+    // Delete ID uploads that were never attached to an application (24h+).
+    const ONE_HOUR = 60 * 60 * 1000;
+    setInterval(() => {
+      deleteUnattachedIdDocuments()
+        .then((n) => { if (n > 0) console.log(`[id-document] Removed ${n} unattached upload(s).`); })
+        .catch((err) => console.error("[id-document] Clean-up error:", err?.message || err));
+    }, ONE_HOUR);
   });
 }
 

@@ -9,6 +9,8 @@ import { publishEvent, publishEventConfirmed } from "../rabbitmq";
 import { refereeVerificationService } from "../services/refereeVerificationService";
 import { getMessagingProvider } from "../messaging";
 import { checkCohortEligibility } from "../utils/cohortEligibility";
+import { findAttachableIdDocument, claimIdDocument, releaseIdDocument } from "../services/idDocuments";
+import { idDocumentExt } from "../utils/idDocumentValidator";
 
 const router = Router();
 
@@ -92,8 +94,12 @@ const submitSchema = z.object({
   cohortId: z.string().uuid().optional().nullable().or(z.literal("")),
   desiredRoleOption1: z.string().optional(),
   desiredRoleOption2: z.string().optional(),
+  // Old browser-side upload fields. No longer accepted (see the check in POST /);
+  // kept in the schema only so an old cached page gets a clear message.
   idDocument: z.string().optional(),
   idDocumentUrl: z.string().optional(),
+  // Id returned by POST /applications/id-document.
+  idDocumentId: z.string().uuid().optional().nullable().or(z.literal("")),
   idType: z.string().optional(),
   idFilename: z.string().optional(),
   idMimeType: z.string().optional(),
@@ -238,6 +244,27 @@ router.post("/", async (req: Request, res: Response) => {
       });
     }
 
+    // ── ID DOCUMENT ──
+    // Only an id issued by POST /applications/id-document is accepted. URLs or
+    // base64 sent by the browser (the old Cloudinary flow) are refused.
+    const idDocumentId = parsed.data.idDocumentId || null;
+    if (!idDocumentId && (parsed.data.idDocument || parsed.data.idDocumentUrl)) {
+      return res.status(400).json({
+        error: "This page is out of date. Please refresh the page and submit your application again.",
+        code: "ID_UPLOAD_OUTDATED",
+      });
+    }
+    let idDocumentMeta: { id: string; mimeType: string } | null = null;
+    if (idDocumentId) {
+      idDocumentMeta = await findAttachableIdDocument(idDocumentId);
+      if (!idDocumentMeta) {
+        return res.status(400).json({
+          error: "Your ID upload has expired or is not valid. Please upload your ID document again.",
+          code: "ID_UPLOAD_INVALID",
+        });
+      }
+    }
+
     // ── EXTRACT REFEREES & RUN FRAUD GATES ──
     const ref1 = {
       fullName: (parsed.data.referee1Name || parseLegacyReference(parsed.data.reference1).fullName || "Referee 1").trim(),
@@ -306,11 +333,22 @@ router.post("/", async (req: Request, res: Response) => {
     const passesAutoShortlist = evaluateAutoShortlist(parsed.data);
     const calculatedStatus: ApplicationStatus = passesAutoShortlist ? "shortlisted" : "pending";
 
-    const { idDocument, ...cleanParsedData } = parsed.data;
-    const hasDocFile = Boolean(idDocument || parsed.data.idDocumentUrl);
+    const {
+      idDocument: _legacyIdDocument,
+      idDocumentUrl: _legacyIdDocumentUrl,
+      idDocumentId: _idDocumentId,
+      idFilename: _clientIdFilename,
+      idMimeType: _clientIdMimeType,
+      ...cleanParsedData
+    } = parsed.data;
+    const hasDocFile = Boolean(idDocumentMeta);
+
+    // Our own id, so the upload can be claimed before the row is inserted.
+    const newApplicationId = uuidv4();
 
     const data = {
       ...cleanParsedData,
+      id: newApplicationId,
       cohortId: targetCohortId || undefined,
       status: calculatedStatus,
       reviewNotes: hasNameMatch
@@ -322,17 +360,38 @@ router.post("/", async (req: Request, res: Response) => {
       devices: parsed.data.devices ? JSON.stringify(parsed.data.devices) : undefined,
       biggestChallenge: parsed.data.biggestChallenge ? JSON.stringify(parsed.data.biggestChallenge) : undefined,
       hasAccess: parsed.data.hasAccess ? JSON.stringify(parsed.data.hasAccess) : undefined,
-      idDocumentUrl: parsed.data.idDocumentUrl || idDocument || undefined,
+      idDocumentId: idDocumentMeta?.id,
       idType: parsed.data.idType || (parsed.data.hasID && parsed.data.hasID !== "No" ? parsed.data.hasID : undefined),
-      idFilename: parsed.data.idFilename || (hasDocFile ? `${parsed.data.firstName}_${parsed.data.lastName}_ID` : undefined),
-      idMimeType: parsed.data.idMimeType || (hasDocFile ? "image/jpeg" : undefined),
+      idFilename: hasDocFile ? `id-document.${idDocumentExt(idDocumentMeta!.mimeType)}` : undefined,
+      idMimeType: idDocumentMeta?.mimeType,
       idUploadedAt: hasDocFile ? new Date() : undefined,
     };
 
-    const [application] = await db
-      .insert(applications)
-      .values(data)
-      .returning();
+    // Claim the upload first: an id can only ever be attached to one application.
+    if (idDocumentMeta) {
+      const claimed = await claimIdDocument(idDocumentMeta.id, newApplicationId);
+      if (!claimed) {
+        return res.status(400).json({
+          error: "Your ID upload has expired or is not valid. Please upload your ID document again.",
+          code: "ID_UPLOAD_INVALID",
+        });
+      }
+    }
+
+    let application: typeof applications.$inferSelect;
+    try {
+      [application] = await db
+        .insert(applications)
+        .values(data)
+        .returning();
+    } catch (insertErr) {
+      if (idDocumentMeta) {
+        await releaseIdDocument(idDocumentMeta.id, newApplicationId).catch((e) =>
+          console.error("[POST /applications] Could not release ID upload:", e?.message || e)
+        );
+      }
+      throw insertErr;
+    }
 
     // Initiate automated referee verification
     try {
@@ -1219,7 +1278,11 @@ function parseArrayFields(a: any) {
     hasAccess: parseSafe(a.has_access || a.hasAccess),
     firstName: a.first_name || a.firstName,
     lastName: a.last_name || a.lastName,
+    // Older records only (Cloudinary). New uploads are private: view them via
+    // GET /applications/:id/id-document.
     idDocumentUrl: a.id_document_url || a.idDocumentUrl,
+    idDocumentId: a.id_document_id || a.idDocumentId || null,
+    hasIdDocument: Boolean(a.id_document_id || a.idDocumentId || a.id_document_url || a.idDocumentUrl),
     idType: a.id_type || a.idType,
     idFilename: a.id_filename || a.idFilename,
     idMimeType: a.id_mime_type || a.idMimeType,

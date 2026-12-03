@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../index";
 import { users } from "../db/schema";
+import { prepareIdDocumentPayload, IdDocumentError } from "../utils/idDocumentPayload";
 
 const router = Router();
 
@@ -13,7 +14,6 @@ const ID_TYPES = [
   "International Passport",
 ] as const;
 
-const MAX_BASE64_LENGTH = 25_000_000; // ~18 MB raw
 const VALID_ROLES = new Set([
   "trainee",
   "trainer",
@@ -217,21 +217,23 @@ router.patch("/:id/id-document", async (req: Request, res: Response) => {
   const docPayload = req.body.idDocument || req.body.idDocumentUrl;
   const rawIdType = req.body.idType || req.body.id_type || "National ID (NIN)";
   const idType = normalizeIdType(rawIdType);
-  const idFilename = req.body.idFilename || req.body.id_filename || "id-document";
-  const idMimeType = req.body.idMimeType || req.body.id_mime_type || "image/jpeg";
 
-  if (!docPayload || typeof docPayload !== "string") {
-    return res.status(400).json({ error: "Missing or invalid ID document data" });
-  }
-
-  // Ensure data URI prefix if raw base64 string was sent
-  let idDocument = docPayload;
-  if (!idDocument.startsWith("data:") && !idDocument.startsWith("http")) {
-    idDocument = `data:${idMimeType};base64,${idDocument}`;
-  }
-
-  if (idDocument.length > MAX_BASE64_LENGTH) {
-    return res.status(400).json({ error: "File too large (max 18 MB)" });
+  // Decode, check the real file type and size, re-encode images (drops EXIF/GPS).
+  // The stored type and filename come from the checked file, not the browser.
+  let idDocument: string;
+  let idFilename: string;
+  let idMimeType: string;
+  try {
+    const prepared = await prepareIdDocumentPayload(docPayload);
+    idDocument = prepared.dataUri;
+    idFilename = prepared.filename;
+    idMimeType = prepared.mimeType;
+  } catch (err: any) {
+    if (err instanceof IdDocumentError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    console.error("[users] id-document check error:", err?.message || err);
+    return res.status(400).json({ error: "The ID document could not be read. Please choose the file again." });
   }
 
   try {
@@ -282,6 +284,13 @@ router.get("/:id/id-document/meta", async (req: Request, res: Response) => {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
     if (!isUuid) {
       return res.status(400).json({ error: "Invalid user ID format" });
+    }
+
+    // Own record, or an admin. (Same rule as the upload above.)
+    const headerUserId = (req.headers["x-user-id"] as string | undefined)?.trim();
+    const headerRole = ((req.headers["x-user-role"] as string | undefined) || "").trim();
+    if (headerUserId !== id && !["admin", "sub_admin"].includes(headerRole)) {
+      return res.status(403).json({ error: "Forbidden — you can only view your own ID document status" });
     }
 
     const user = await resolveUserForIdDocument(id, req);
@@ -350,12 +359,20 @@ router.get("/:id/id-document", async (req: Request, res: Response) => {
     const base64Data = idDoc.replace(/^data:[^;]+;base64,/, "");
     const buffer     = Buffer.from(base64Data, "base64");
 
-    const mimeType = user.idMimeType || user.id_mime_type || "application/octet-stream";
-    const filename = user.idFilename || user.id_filename || "id-document";
+    // Older uploads stored whatever type and filename the browser sent, so only
+    // serve the four allowed types and a safe filename.
+    const storedMime = String(user.idMimeType || user.id_mime_type || "").toLowerCase();
+    const SERVABLE = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+    const mimeType = SERVABLE.includes(storedMime) ? storedMime : "application/octet-stream";
+    const rawName = String(user.idFilename || user.id_filename || "id-document");
+    const filename = rawName.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) || "id-document";
 
     res.setHeader("Content-Type", mimeType);
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.setHeader("Content-Length", buffer.length);
+    res.setHeader("Cache-Control", "no-store, private");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
     return res.send(buffer);
   } catch (err) {
     console.error("[users] id-document download error:", err);

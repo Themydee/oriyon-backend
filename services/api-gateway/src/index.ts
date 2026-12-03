@@ -215,6 +215,18 @@ const contactLimiter = rateLimit({
   message: { error: "You have sent several messages recently. Please wait 10 minutes and try again." },
 });
 
+// ID document uploads on /apply — 10 per 15 minutes per visitor IP (same
+// visitor-IP logic as the contact limiter above).
+const idUploadLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `id-upload:${resolveClientIp(req)}`,
+  message: { error: "Too many uploads. Please wait 15 minutes and try again." },
+});
+
 // 3. Public Form / Submission Limiter — 30 submissions per 15 minutes per IP
 const submissionLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -392,6 +404,29 @@ app.patch(
 app.post(
   "/api/applications",
   submissionLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+
+// Government ID upload for /apply (public). The service checks and stores the
+// file privately and returns only an id. The multipart body is streamed through.
+app.post(
+  "/api/applications/id-document",
+  idUploadLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// View an application's ID (admin only). Every view is logged by the service.
+app.get(
+  "/api/applications/:id/id-document",
+  authenticate,
+  requireRole("admin", "sub_admin"),
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
