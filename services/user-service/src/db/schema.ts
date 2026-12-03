@@ -85,6 +85,11 @@ export const groups = pgTable("groups", {
   description: text("description"),
   practicalDay: varchar("practical_day", { length: 255 }),
 
+  // Places per group: regular trainee places (with per-track limits, see
+  // services/groupAllocation.ts) plus flexible proxy places for overflow.
+  traineeCapacity: integer("trainee_capacity").notNull().default(50),
+  proxyCapacity: integer("proxy_capacity").notNull().default(2),
+
   isActive: boolean("is_active").notNull().default(true),
 
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -101,6 +106,9 @@ export const groupMembers = pgTable("group_members", {
   userId: uuid("user_id")
     .notNull()
     .references(() => users.id, { onDelete: "cascade" }),
+
+  // 'trainee' (one of the group's regular places) or 'proxy' (overflow place)
+  slotType: varchar("slot_type", { length: 20 }).notNull().default("trainee"),
 
   joinedAt: timestamp("joined_at").notNull().defaultNow(),
 });

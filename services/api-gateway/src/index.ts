@@ -1376,6 +1376,28 @@ app.post(
     changeOrigin: true,
   }),
 );
+// Groups A–Z allocation (preview with dryRun, or apply)
+app.post(
+  "/api/cohorts/:id/groups/auto-allocate",
+  authenticate,
+  requireRole("admin", "sub_admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: USER_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Move a member between a trainee place and a proxy place
+app.patch(
+  "/api/cohorts/:cohortId/groups/:groupId/members/:userId",
+  authenticate,
+  requireRole("admin", "sub_admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: USER_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
 app.patch(
   "/api/cohorts/:cohortId/groups/:groupId",
   authenticate,

@@ -178,6 +178,40 @@ export async function fetchUser(userId: string, fallbackEmail?: string): Promise
   }
 }
 
+// ─────────────────────────────────────────────
+// Per-cohort unlock dates for learners
+// ─────────────────────────────────────────────
+// Trainees and coordinators get their OWN cohort's week unlock dates
+// (cohort_week_schedules), falling back to the master week date where the
+// cohort has none. Their own cohort is always used, never one passed in the
+// request, so nobody can pick an earlier cohort's (already passed) dates.
+
+const COHORT_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+function isLearnerRequest(req: Request): boolean {
+  const role = String(req.headers["x-user-role"] || "").toLowerCase();
+  return role === "trainee" || role === "coordinator";
+}
+
+async function learnerCohortId(req: Request): Promise<string | null> {
+  const userId = req.headers["x-user-id"];
+  if (typeof userId !== "string" || !COHORT_UUID.test(userId)) return null;
+  const user = await fetchUser(userId, getRequestUserEmail(req));
+  const cohortId = user?.cohortId || user?.cohortMembers?.[0]?.cohortId;
+  return typeof cohortId === "string" && COHORT_UUID.test(cohortId) ? cohortId : null;
+}
+
+// The unlock date that applies to this learner for one week.
+async function learnerUnlockDate(
+  req: Request,
+  week: { id: string; weekNumber: number; unlockDate: Date | null },
+): Promise<Date | null> {
+  const cohortId = await learnerCohortId(req);
+  if (!cohortId) return week.unlockDate ?? null;
+  const [withSchedule] = await overlayCohortSchedules([week], cohortId);
+  return withSchedule?.unlockDate ?? null;
+}
+
 async function resolveCandidateUserIds(userId: string, fallbackEmail?: string): Promise<{ candidateIds: string[]; email: string }> {
   const isUuid = (str: any) => typeof str === "string" && /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(str);
   const idSet = new Set<string>();
@@ -749,8 +783,14 @@ weeksRouter.get("/", async (req: Request, res: Response) => {
       }
     }
     const orderedWeeks = Array.from(dedupedByNumber.values()).sort((a, b) => a.weekNumber - b.weekNumber);
-    const allWeeks = isUuidStr(cohortId)
-      ? await overlayCohortSchedules(orderedWeeks, cohortId)
+    // Learners always get their own cohort's unlock dates; staff get the
+    // dates of the cohort they asked for (if any).
+    let scheduleCohortId: string | null = isUuidStr(cohortId) ? cohortId : null;
+    if (isLearnerRequest(req)) {
+      scheduleCohortId = (await learnerCohortId(req)) ?? scheduleCohortId;
+    }
+    const allWeeks = scheduleCohortId
+      ? await overlayCohortSchedules(orderedWeeks, scheduleCohortId)
       : orderedWeeks;
 
     if (!allWeeks || allWeeks.length === 0) {
@@ -796,13 +836,11 @@ weeksRouter.get("/:id", async (req: Request, res: Response) => {
     const [week] = await db.select().from(weeks).where(eq(weeks.id, req.params.id)).limit(1);
     if (!week) return res.status(404).json({ error: "Week not found" });
 
-    // Secure unlockDate for trainees
-    const userRole = req.headers["x-user-role"] as string;
-    if ((userRole === "trainee" || userRole === "coordinator") && week.unlockDate) {
-      const now = new Date();
-      const unlock = new Date(week.unlockDate);
-      if (now < unlock) {
-        return res.status(403).json({ error: `This week is locked until ${unlock.toLocaleDateString()}` });
+    // Secure unlock date for trainees: their cohort's date, else the week's own
+    if (isLearnerRequest(req)) {
+      const unlock = await learnerUnlockDate(req, week);
+      if (unlock && new Date() < new Date(unlock)) {
+        return res.status(403).json({ error: `This week is locked until ${new Date(unlock).toLocaleDateString()}` });
       }
     }
 
@@ -911,15 +949,13 @@ lessonsRouter.get("/:id", async (req: Request, res: Response) => {
     const [lesson] = await db.select().from(lessons).where(eq(lessons.id, req.params.id)).limit(1);
     if (!lesson) return res.status(404).json({ error: "Lesson not found" });
 
-    // Secure unlockDate for trainees
-    const userRole = req.headers["x-user-role"] as string;
-    if (userRole === "trainee" || userRole === "coordinator") {
+    // Secure unlock date for trainees: their cohort's date, else the week's own
+    if (isLearnerRequest(req)) {
       const [week] = await db.select().from(weeks).where(eq(weeks.id, lesson.weekId)).limit(1);
-      if (week && week.unlockDate) {
-        const now = new Date();
-        const unlock = new Date(week.unlockDate);
-        if (now < unlock) {
-          return res.status(403).json({ error: `This week is locked until ${unlock.toLocaleDateString()}` });
+      if (week) {
+        const unlock = await learnerUnlockDate(req, week);
+        if (unlock && new Date() < new Date(unlock)) {
+          return res.status(403).json({ error: `This week is locked until ${new Date(unlock).toLocaleDateString()}` });
         }
       }
     }
