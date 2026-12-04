@@ -1,3 +1,4 @@
+import "./_dbGuard"; // DEP-06: must stay first — refuses to run against a non-test database
 import "dotenv/config";
 import assert from "assert";
 import { normalizeNigerianPhone, arePhoneNumbersEqual, isValidNigerianPhone, maskPhoneNumber } from "../src/utils/phone";

@@ -1,3 +1,4 @@
+import "./_dbGuard"; // DEP-06: must stay first — refuses to run against a non-test database
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import http from "node:http";

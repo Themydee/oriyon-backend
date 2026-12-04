@@ -387,6 +387,21 @@ export async function handleCentralPaystackWebhook(req: Request, res: Response) 
           .limit(1);
 
         if (payment) {
+          // PAY-01: same checks as the registration-fee flow (B).
+          if (payment.status === "success") {
+            console.log(`[Central Webhook] Cooperative contribution ${reference} already confirmed.`);
+            return res.status(200).json({ received: true, alreadyConfirmed: true });
+          }
+
+          // The amount was set by the server when the payment was initialised;
+          // the browser popup can change what is actually charged.
+          if (amountKobo !== payment.amount || currency !== payment.currency.toUpperCase()) {
+            console.error(
+              `[SECURITY ALERT] Cooperative contribution mismatch for ref ${reference}: Expected ${payment.amount} ${payment.currency}, got ${amountKobo} ${currency}`
+            );
+            return res.status(400).json({ error: "Webhook amount or currency mismatch." });
+          }
+
           await db
             .update(cooperativePayments)
             .set({

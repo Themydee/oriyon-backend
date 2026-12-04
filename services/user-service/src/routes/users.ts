@@ -124,6 +124,44 @@ function getCaller(req: Request) {
   };
 }
 
+// AUTHZ-01: a caller who is not staff may only see their own entry in a
+// cohort or group member list (matched by id, or by email for accounts whose
+// ids were split), and may not see trainers' contact details.
+function ownMemberEntriesOnly<T extends { id: string | null; email?: string | null }>(
+  caller: ReturnType<typeof getCaller>,
+  members: T[]
+): T[] {
+  if (caller.isStaff) return members;
+  return members.filter(
+    (m) =>
+      (caller.userId !== null && m.id === caller.userId) ||
+      (caller.email !== null && typeof m.email === "string" && m.email.toLowerCase() === caller.email)
+  );
+}
+
+function withoutContactDetails<T extends { email?: unknown; phone?: unknown }>(
+  caller: ReturnType<typeof getCaller>,
+  people: T[]
+): object[] {
+  if (caller.isStaff) return people;
+  return people.map(({ email: _email, phone: _phone, ...rest }) => rest);
+}
+
+// Last-admin protection: the platform must always keep at least one active
+// admin. Used by bulk-status, PATCH /users/:id and DELETE /users/:id.
+async function countActiveAdmins(): Promise<number> {
+  const [{ count }] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(users)
+    .where(and(sql`lower(${users.role}) = 'admin'`, eq(users.isActive, true)));
+  return Number(count);
+}
+
+const isActiveAdmin = (u: { role: string | null; isActive: boolean | null } | undefined) =>
+  Boolean(u && u.isActive && String(u.role ?? "").toLowerCase() === "admin");
+
+const LAST_ADMIN_ERROR = "This would leave no active admin account";
+
 // ─────────────────────────────────────────────
 // USERS
 // ─────────────────────────────────────────────
@@ -1011,7 +1049,36 @@ userRouter.post("/bulk-status", async (req: Request, res: Response) => {
 
   const { userIds, isActive, blacklistReason } = parsed.data;
 
+  // AUTHZ-02: same protections as DELETE /users/:id, enforced here as well as
+  // at the gateway.
+  const caller = getCaller(req);
+  if (!caller.isUserAdmin) {
+    return res.status(403).json({ error: "Forbidden — insufficient role" });
+  }
+
   try {
+    const targets = await db
+      .select({ id: users.id, role: users.role, isActive: users.isActive })
+      .from(users)
+      .where(inArray(users.id, userIds));
+
+    const isPrivileged = (role: string | null) => PRIVILEGED_ROLES.includes(String(role ?? "").toLowerCase());
+    if (!caller.isFullAdmin && targets.some((t) => isPrivileged(t.role))) {
+      return res.status(403).json({ error: "Only an admin can change the status of admin or sub-admin accounts" });
+    }
+
+    if (!isActive) {
+      const activeAdminTargets = targets.filter(isActiveAdmin).length;
+      if (activeAdminTargets > 0 && (await countActiveAdmins()) - activeAdminTargets < 1) {
+        return res.status(409).json({ error: LAST_ADMIN_ERROR });
+      }
+    }
+
+    console.warn(
+      `[user-service][audit] bulk-status by ${caller.userId ?? "unknown"} (${caller.role}): ` +
+        `isActive=${isActive} for ${targets.length} user(s)`
+    );
+
     const updatedUsers = await db
       .update(users)
       .set({
@@ -1193,6 +1260,21 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
       }
     }
 
+    // Never deactivate or demote the last active admin (yourself included).
+    const removesAdmin =
+      parsed.data.isActive === false ||
+      (typeof parsed.data.role === "string" && parsed.data.role.trim().toLowerCase() !== "admin");
+    if (removesAdmin) {
+      const [target] = await db
+        .select({ role: users.role, isActive: users.isActive })
+        .from(users)
+        .where(eq(users.id, resolvedTargetId))
+        .limit(1);
+      if (isActiveAdmin(target) && (await countActiveAdmins()) <= 1) {
+        return res.status(409).json({ error: LAST_ADMIN_ERROR });
+      }
+    }
+
     const updateData: any = { ...parsed.data, updatedAt: new Date() };
     delete updateData.idDocumentUrl;
     if (parsed.data.isActive === true) {
@@ -1330,15 +1412,17 @@ userRouter.delete("/:id", async (req: Request, res: Response) => {
     return res.status(403).json({ error: "Forbidden — insufficient role" });
   }
   try {
-    if (!caller.isFullAdmin) {
-      const [target] = await db
-        .select({ role: users.role })
-        .from(users)
-        .where(eq(users.id, req.params.id))
-        .limit(1);
-      if (target && PRIVILEGED_ROLES.includes(String(target.role).toLowerCase())) {
-        return res.status(403).json({ error: "Only an admin can deactivate admin or sub-admin accounts" });
-      }
+    const [target] = await db
+      .select({ role: users.role, isActive: users.isActive })
+      .from(users)
+      .where(eq(users.id, req.params.id))
+      .limit(1);
+    if (!caller.isFullAdmin && target && PRIVILEGED_ROLES.includes(String(target.role).toLowerCase())) {
+      return res.status(403).json({ error: "Only an admin can deactivate admin or sub-admin accounts" });
+    }
+    // Never deactivate the last active admin (yourself included).
+    if (isActiveAdmin(target) && (await countActiveAdmins()) <= 1) {
+      return res.status(409).json({ error: LAST_ADMIN_ERROR });
     }
     const [deactivated] = await db
       .update(users)
@@ -1723,7 +1807,7 @@ cohortRouter.get("/:id", async (req: Request, res: Response) => {
     // A cohort that no longer takes new people (closed, inactive or ended) is
     // a past cohort; its members get the "{name} Member" badge.
     const isPastCohort = !acceptsNewMembers(cohort);
-    const membersWithTags = members.map((m) => ({
+    const membersWithTags = ownMemberEntriesOnly(getCaller(req), members).map((m) => ({
       ...m,
       cohortName: cohort.name,
       ...pastCohortFields(isPastCohort ? { id: cohort.id, name: cohort.name } : null, cohort.name),
@@ -2027,14 +2111,16 @@ cohortRouter.get("/:id/groups", async (req: Request, res: Response) => {
       trainersByGroup.set(t.groupId, list);
     }
 
+    const caller = getCaller(req);
     const groupsWithMembers = allGroups.map((group) => {
       const members = membersByGroup.get(group.id) || [];
       const trainers = trainersByGroup.get(group.id) || [];
       return {
         ...group,
+        // Counted before filtering, so seat numbers stay correct for everyone.
         memberCount: members.length,
-        members,
-        trainers,
+        members: ownMemberEntriesOnly(caller, members),
+        trainers: withoutContactDetails(caller, trainers),
       };
     });
 
