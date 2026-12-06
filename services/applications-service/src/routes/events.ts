@@ -7,6 +7,7 @@ import { db } from "../index";
 import { eventRegistrations } from "../db/schema";
 import { sendEventRegistrationEmail } from "../services/eventEmails";
 import { requireEnv } from "../utils/env";
+import { rejectBadEmail } from "../utils/emailCheck";
 
 const router = Router();
 const JWT_SECRET = requireEnv("JWT_SECRET");
@@ -104,6 +105,7 @@ router.post("/:eventSlug/registrations", async (req: Request, res: Response) => 
   const { fullName, gender, age } = validation.data;
   const normalizedEmail = validation.data.email.trim().toLowerCase();
   const trimmedName = fullName.trim();
+  if (await rejectBadEmail(res, normalizedEmail)) return;
 
   try {
     // 1. Duplicate check (eventSlug + email)

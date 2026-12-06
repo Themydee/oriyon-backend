@@ -14,6 +14,7 @@ import {
   contactHourlyCapReached,
   recordAcceptedContact,
 } from "./contactProtection";
+import { checkEmailAddress } from "../utils/emailCheck";
 
 export const contactRouter = Router();
 export const newsletterRouter = Router();
@@ -37,7 +38,8 @@ const CONTACT_SUCCESS = { message: "Message sent successfully" };
 
 // POST /contact
 // Checks run in this order and every one happens before any email is sent:
-// honeypot → field validation → Turnstile → duplicate → hourly cap.
+// honeypot → field validation → email domain → Turnstile → duplicate → hourly cap.
+// (The email check runs before Turnstile so a typo does not use up the token.)
 contactRouter.post("/", async (req: Request, res: Response) => {
   const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
 
@@ -51,6 +53,11 @@ contactRouter.post("/", async (req: Request, res: Response) => {
   if (!parsed.success) {
     const fieldErrors = contactFieldErrors(parsed.error);
     return res.status(400).json({ error: Object.values(fieldErrors)[0] || "Invalid submission", fieldErrors });
+  }
+
+  const emailCheck = await checkEmailAddress(parsed.data.email);
+  if (!emailCheck.ok) {
+    return res.status(400).json({ error: emailCheck.message, fieldErrors: { email: emailCheck.message }, code: emailCheck.code });
   }
 
   const turnstile = await verifyTurnstile(body.turnstileToken);
@@ -120,6 +127,9 @@ newsletterRouter.post("/subscribe", async (req: Request, res: Response) => {
 
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  const emailCheck = await checkEmailAddress(parsed.data.email);
+  if (!emailCheck.ok) return res.status(400).json({ error: emailCheck.message, field: "email", code: emailCheck.code });
 
   try {
     await db

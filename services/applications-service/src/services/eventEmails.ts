@@ -15,7 +15,8 @@ function escapeHtml(value: string) {
     .replace(/'/g, "&#39;");
 }
 
-function baseLayout(content: string) {
+// Also used by applicationEmailVerification.ts for the application code email.
+export function baseLayout(content: string) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>

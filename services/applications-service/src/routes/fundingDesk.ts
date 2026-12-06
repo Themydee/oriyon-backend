@@ -1,6 +1,7 @@
 import { Router, Request, Response } from "express";
 import { eq, desc, or } from "drizzle-orm";
 import { db } from "../index";
+import { rejectBadEmail } from "../utils/emailCheck";
 import {
   fundingOpportunities,
   fundingMaterials,
@@ -681,6 +682,7 @@ router.post("/newsletter", async (req: Request, res: Response) => {
     }
 
     const normalized = email.toLowerCase().trim();
+    if (await rejectBadEmail(res, normalized)) return;
     const alreadySubscribedResponse = {
       success: true,
       alreadySubscribed: true,

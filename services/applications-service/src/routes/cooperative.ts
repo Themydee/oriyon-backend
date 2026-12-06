@@ -8,6 +8,7 @@ import { db } from "../index";
 import { cooperativeMembers, applications, cooperatives, cooperativePayments, payments, announcements } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
 import { MOCK_PAYMENTS_ALLOWED } from "../utils/env";
+import { rejectBadEmail } from "../utils/emailCheck";
 
 const router = Router();
 
@@ -624,6 +625,8 @@ router.post("/join", async (req: Request, res: Response) => {
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
+  // Email is optional on join; when given it must be able to receive mail.
+  if (parsed.data.email && (await rejectBadEmail(res, parsed.data.email))) return;
 
   const {
     applicationId,
