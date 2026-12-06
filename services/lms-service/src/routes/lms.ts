@@ -19,6 +19,7 @@ import {
   getLatestPublishedRevision,
   overlayCohortSchedules,
 } from "./masterCurriculum";
+import { getCohortWeeks, isWeekInCohortCurriculum } from "../services/cohortLessons";
 
 type WeekRow = InferModel<typeof weeks>;
 
@@ -1063,6 +1064,129 @@ lessonsRouter.patch("/:id", async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────
 
 // POST /lms/progress
+// BL-04: what a trainee may mark complete. The lesson must belong to the week,
+// the trainee must be a member of the cohort, the week must be part of that
+// cohort's curriculum (owned or attached revision), the week must have
+// unlocked under the cohort's schedule, and every earlier week's published
+// quiz must have been passed (unless the cohort's schedule marks that quiz as
+// not required). Staff are not checked (corrections).
+type CompletionCheck = { ok: true } | { ok: false; status: number; error: string; code: string };
+async function checkTraineeCompletion(
+  userId: string,
+  lessonId: string,
+  weekId: string,
+  cohortId: string
+): Promise<CompletionCheck> {
+  const [lesson] = await db
+    .select({ weekId: lessons.weekId, isArchived: lessons.isArchived })
+    .from(lessons)
+    .where(eq(lessons.id, lessonId))
+    .limit(1);
+  if (!lesson || lesson.isArchived || lesson.weekId !== weekId) {
+    return { ok: false, status: 400, error: "This lesson does not belong to that week.", code: "LESSON_WEEK_MISMATCH" };
+  }
+
+  const [week] = await db.select().from(weeks).where(eq(weeks.id, weekId)).limit(1);
+  if (!week || week.isArchived) {
+    return { ok: false, status: 400, error: "This week is not available.", code: "WEEK_NOT_FOUND" };
+  }
+
+  const user = await fetchUser(userId);
+  if (!user) {
+    return {
+      ok: false,
+      status: 503,
+      error: "We couldn't confirm your cohort right now. Please try again in a moment.",
+      code: "COHORT_CHECK_UNAVAILABLE",
+    };
+  }
+  const memberOf = new Set(
+    [user.cohortId, ...(user.cohortMembers ?? []).map((m) => m.cohortId)].filter(Boolean)
+  );
+  if (!memberOf.has(cohortId)) {
+    return { ok: false, status: 403, error: "You are not enrolled in this cohort.", code: "NOT_IN_COHORT" };
+  }
+
+  if (!(await isWeekInCohortCurriculum(week, cohortId))) {
+    return { ok: false, status: 403, error: "This lesson is not part of your cohort's curriculum.", code: "NOT_IN_CURRICULUM" };
+  }
+
+  // Same unlock rule as GET /lms/weeks: unlocked when there is no date or it has passed.
+  const [scheduled] = await overlayCohortSchedules(
+    [{ id: week.id, weekNumber: week.weekNumber, unlockDate: week.unlockDate }],
+    cohortId
+  );
+  const unlock = scheduled?.unlockDate ? new Date(scheduled.unlockDate) : null;
+  if (unlock && unlock.getTime() > Date.now()) {
+    const opens = unlock.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "Africa/Lagos" });
+    return { ok: false, status: 403, error: `This week opens on ${opens}.`, code: "WEEK_LOCKED" };
+  }
+
+  // Earlier weeks' quizzes must be passed first. Only weeks that actually have
+  // a published quiz count; a schedule with quiz_required = false skips a week.
+  if (week.weekNumber > 1) {
+    const { weeks: cohortWeeks } = await getCohortWeeks(cohortId);
+    const earlier = cohortWeeks.filter((w) => w.weekNumber < week.weekNumber);
+    if (earlier.length > 0) {
+      const scheduledEarlier = await overlayCohortSchedules(
+        earlier.map((w) => ({
+          id: w.id,
+          weekNumber: w.weekNumber,
+          unlockDate: w.unlockDate,
+          requiresQuizPass: undefined as boolean | undefined, // filled in from the cohort schedule
+        })),
+        cohortId
+      );
+      const quizNotRequired = new Set(
+        scheduledEarlier.filter((w) => w.requiresQuizPass === false).map((w) => w.id)
+      );
+
+      const earlierQuizzes = await db
+        .select({ id: quizzes.id, weekId: quizzes.weekId })
+        .from(quizzes)
+        .where(
+          and(
+            inArray(quizzes.weekId, earlier.map((w) => w.id)),
+            eq(quizzes.isPublished, true),
+            eq(quizzes.isArchived, false)
+          )
+        );
+      const quizIdsByWeek = new Map<string, string[]>();
+      for (const q of earlierQuizzes) {
+        if (!q.weekId || quizNotRequired.has(q.weekId)) continue;
+        quizIdsByWeek.set(q.weekId, [...(quizIdsByWeek.get(q.weekId) ?? []), q.id]);
+      }
+
+      if (quizIdsByWeek.size > 0) {
+        const passedRows = await db
+          .select({ quizId: quizAttempts.quizId })
+          .from(quizAttempts)
+          .where(
+            and(
+              eq(quizAttempts.userId, userId),
+              eq(quizAttempts.passed, true),
+              inArray(quizAttempts.quizId, Array.from(quizIdsByWeek.values()).flat())
+            )
+          );
+        const passed = new Set(passedRows.map((r) => r.quizId));
+        for (const w of earlier) {
+          const ids = quizIdsByWeek.get(w.id);
+          if (ids && !ids.some((id) => passed.has(id))) {
+            return {
+              ok: false,
+              status: 403,
+              error: `Pass the Week ${w.weekNumber} quiz before continuing.`,
+              code: "PREVIOUS_QUIZ_REQUIRED",
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 progressRouter.post("/", async (req: Request, res: Response) => {
   const schema = z.object({
     userId: z.string().uuid(),
@@ -1081,6 +1205,11 @@ progressRouter.post("/", async (req: Request, res: Response) => {
   }
 
   try {
+    if (!isStaffRole(req)) {
+      const check = await checkTraineeCompletion(userId, lessonId, weekId, cohortId);
+      if (!check.ok) return res.status(check.status).json({ error: check.error, code: check.code });
+    }
+
     const [existing] = await db
       .select()
       .from(progress)
