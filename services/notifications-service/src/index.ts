@@ -314,6 +314,45 @@ async function setupConsumers() {
     },
   );
 
+  // INT-05: these two events were published by applications-service but had
+  // no consumer, so RabbitMQ dropped them and no confirmation was ever sent.
+  // The payload already carries the finished subject and html, built by
+  // applications-service with every user-supplied value escaped — the same
+  // email its direct-send fallback uses — so it is sent as-is.
+  await consumeEvent(
+    "workshop.waitlist_confirmed",
+    "notifications.workshop.waitlist_confirmed",
+    async (payload) => {
+      const p = payload as any;
+      const email = p.email || p.to;
+      if (!email || typeof p.subject !== "string" || typeof p.html !== "string") {
+        console.warn("[notifications] workshop.waitlist_confirmed missing email/subject/html — skipping");
+        return;
+      }
+      console.log("[notifications] Processing workshop waitlist confirmation email");
+      await sendEmail({ to: email, subject: p.subject, html: p.html });
+    },
+  );
+
+  // ── Events ────────────────────────────────────
+
+  await consumeEvent(
+    "event.registration_confirmed",
+    "notifications.event.registration_confirmed",
+    async (payload) => {
+      const p = payload as any;
+      const email = p.email || p.to;
+      if (!email || typeof p.subject !== "string" || typeof p.html !== "string") {
+        console.warn("[notifications] event.registration_confirmed missing email/subject/html — skipping");
+        return;
+      }
+      console.log(
+        `[notifications] Processing event registration confirmation email (ref ${p.registrationReference || "unknown"})`
+      );
+      await sendEmail({ to: email, subject: p.subject, html: p.html });
+    },
+  );
+
   // ── Grievances / Complaints ───────────────────
 
   await consumeEvent(
