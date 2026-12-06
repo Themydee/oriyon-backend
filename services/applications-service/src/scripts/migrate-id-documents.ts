@@ -95,7 +95,10 @@ async function migrate(apply: boolean) {
         continue;
       }
       const sha256 = crypto.createHash("sha256").update(clean.data).digest("hex");
-      await sql.begin(async (tx) => {
+      await sql.begin(async (transaction) => {
+        // postgres 3.4.8 types drop the tagged-template call signature from
+        // TransactionSql; at runtime the transaction is callable like sql.
+        const tx = transaction as unknown as postgres.Sql;
         const [doc] = await tx`
           INSERT INTO application_id_documents (application_id, data, mime_type, size_bytes, sha256, attached_at)
           VALUES (${r.id}, ${clean.data}, ${clean.mimeType}, ${clean.data.length}, ${sha256}, now())
