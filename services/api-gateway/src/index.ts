@@ -1653,14 +1653,7 @@ app.get(
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
-app.delete(
-  "/api/lms/quizzes/admin/attempts",
-  authenticate,
-  // Deletes EVERY quiz attempt in every cohort — full admins only.
-  requireRole("admin"),
-  keepPath,
-  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
-);
+// DELETE /api/lms/quizzes/admin/attempts (clear ALL attempts) was removed — EXM-02.
 app.delete(
   "/api/lms/quizzes/admin/attempts/:id",
   authenticate,

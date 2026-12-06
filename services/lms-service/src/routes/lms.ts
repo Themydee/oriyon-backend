@@ -1598,22 +1598,16 @@ quizzesRouter.delete("/admin/attempts/:id", async (req: Request, res: Response) 
   }
 });
 
-// ADMIN — clear all quiz attempts
+// ADMIN — clear all quiz attempts: REMOVED (EXM-02)
 // DELETE /lms/quizzes/admin/attempts
-quizzesRouter.delete("/admin/attempts", async (req: Request, res: Response) => {
-  // Wipes every attempt in every cohort: full admin only (gateway checks too).
-  const role = (req.headers["x-user-role"] as string | undefined)?.trim().toLowerCase();
-  if (role !== "admin") {
-    return res.status(403).json({ error: "Forbidden — only an admin can clear all quiz attempts" });
-  }
-  console.warn(`[lms][audit] ALL quiz attempts cleared by ${req.headers["x-user-email"] || req.headers["x-user-id"] || "unknown"}`);
-  try {
-    await db.delete(quizAttempts);
-    return res.json({ message: "All quiz attempts cleared successfully" });
-  } catch (err) {
-    console.error("DELETE /lms/quizzes/admin/attempts error:", err);
-    return res.status(500).json({ error: "Failed to clear quiz attempts" });
-  }
+// This used to delete every quiz attempt in every cohort, which destroys exam
+// eligibility data. It is kept only to answer 410 so nothing can fall through
+// to another route. Delete single attempts with DELETE /admin/attempts/:id.
+quizzesRouter.delete("/admin/attempts", (req: Request, res: Response) => {
+  console.warn(
+    `[lms][audit] Blocked request to clear ALL quiz attempts from ${req.headers["x-user-id"] || "unknown"}`
+  );
+  return res.status(410).json({ error: "Clearing all quiz attempts has been removed. Delete single attempts instead." });
 });
 
 // GET /lms/quizzes/:id
