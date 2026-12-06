@@ -11,6 +11,13 @@ import { getMessagingProvider } from "../messaging";
 import { checkCohortEligibility } from "../utils/cohortEligibility";
 import { findAttachableIdDocument, claimIdDocument, releaseIdDocument } from "../services/idDocuments";
 import { idDocumentExt } from "../utils/idDocumentValidator";
+import { checkEmailAddress } from "../utils/emailCheck";
+import {
+  isApplicationEmailVerificationRequired,
+  isValidApplicationEmailToken,
+  issueApplicationEmailCode,
+  verifyApplicationEmailCode,
+} from "../services/applicationEmailVerification";
 
 const router = Router();
 
@@ -35,6 +42,8 @@ const submitSchema = z.object({
   firstName: z.string().min(1),
   lastName: z.string().min(1),
   email: z.string().email(),
+  // Issued by POST /applications/email-challenges/verify (layer 4)
+  emailVerificationToken: z.string().max(2000).optional().nullable(),
   phone: z.string().min(7),
   age: z.string().optional(),
   gender: z.string().optional(),
@@ -218,6 +227,65 @@ function parseLegacyReference(refText: string | undefined): { fullName: string; 
   return { fullName, phone, relationship };
 }
 
+// ─────────────────────────────────────────────
+// EMAIL VERIFICATION (public) — layer 4
+// Declared before the other routes so nothing else can match these paths.
+// ─────────────────────────────────────────────
+const emailOnlySchema = z.object({ email: z.string().email().max(255) });
+
+// GET /applications/email-challenges/config — lets the form know whether
+// verification is enforced, so the website follows the env switch.
+router.get("/email-challenges/config", (_req: Request, res: Response) => {
+  return res.json({ required: isApplicationEmailVerificationRequired() });
+});
+
+// POST /applications/email-challenges — email a 6-digit code
+router.post("/email-challenges", async (req: Request, res: Response) => {
+  const parsed = emailOnlySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Please enter a valid email address.", field: "email" });
+  }
+  try {
+    const check = await checkEmailAddress(parsed.data.email);
+    if (!check.ok) return res.status(400).json({ error: check.message, field: "email", code: check.code });
+
+    // Tell people who already applied now, not after they fill in the whole form.
+    const [existing] = await db
+      .select({ id: applications.id })
+      .from(applications)
+      .where(eq(sql`LOWER(${applications.email})`, check.email))
+      .limit(1);
+    if (existing) {
+      return res.status(409).json({ error: "An application with this email address already exists.", field: "email" });
+    }
+
+    const result = await issueApplicationEmailCode(check.email, req.ip || "");
+    if (!result.ok) return res.status(result.status).json({ error: result.error, field: "email", code: result.code });
+    return res.json({ success: true, message: "We've sent a 6-digit code to your email address.", expiresInMinutes: 10 });
+  } catch (err) {
+    console.error("[POST /applications/email-challenges] error:", err);
+    return res.status(500).json({ error: "Could not send a verification code. Please try again." });
+  }
+});
+
+// POST /applications/email-challenges/verify — check the code, return a token
+router.post("/email-challenges/verify", async (req: Request, res: Response) => {
+  const parsed = z
+    .object({ email: z.string().email().max(255), code: z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit code.") })
+    .safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || "Enter the 6-digit code.", field: "code" });
+  }
+  try {
+    const result = await verifyApplicationEmailCode(parsed.data.email.trim().toLowerCase(), parsed.data.code);
+    if (!result.ok) return res.status(result.status).json({ error: result.error, field: "code", code: result.code });
+    return res.json({ success: true, emailVerificationToken: result.token });
+  } catch (err) {
+    console.error("[POST /applications/email-challenges/verify] error:", err);
+    return res.status(500).json({ error: "Could not check the code. Please try again." });
+  }
+});
+
 router.post("/", async (req: Request, res: Response) => {
   const parsed = submitSchema.safeParse(req.body);
   if (parsed.success && parsed.data.financiallyAbleToConvey?.trim().toLowerCase() === "no") {
@@ -236,6 +304,24 @@ router.post("/", async (req: Request, res: Response) => {
   }
 
   try {
+    // ── EMAIL CHECKS ──
+    // Layers 1 and 3: the address must be able to receive mail and not be disposable.
+    const emailCheck = await checkEmailAddress(parsed.data.email);
+    if (!emailCheck.ok) {
+      return res.status(400).json({ error: emailCheck.message, field: "email", code: emailCheck.code });
+    }
+    // Layer 4: proof the applicant controls the address (switched on by env).
+    if (
+      isApplicationEmailVerificationRequired() &&
+      !isValidApplicationEmailToken(parsed.data.emailVerificationToken, emailCheck.email)
+    ) {
+      return res.status(400).json({
+        error: "Please verify your email address before submitting. Your verification may have expired — request a new code on the first step.",
+        field: "email",
+        code: "EMAIL_NOT_VERIFIED",
+      });
+    }
+
     // ── MANDATORY REFEREE DECLARATION CHECK ──
     if (!parsed.data.refereeDeclarationConfirmed) {
       return res.status(400).json({
@@ -339,6 +425,7 @@ router.post("/", async (req: Request, res: Response) => {
       idDocumentId: _idDocumentId,
       idFilename: _clientIdFilename,
       idMimeType: _clientIdMimeType,
+      emailVerificationToken: _emailVerificationToken, // checked above; never stored
       ...cleanParsedData
     } = parsed.data;
     const hasDocFile = Boolean(idDocumentMeta);
