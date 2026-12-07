@@ -11,6 +11,7 @@ import { EVENTS } from "../types";
 import { getClientFrontendUrl } from "../utils/urlHelper";
 import { internalHeaders } from "../middleware/internalAuth";
 import { hashToken, tokenLookupValues, generateOneTimeToken } from "../utils/tokens";
+import { resolveScope, resolvePermissions } from "../utils/access";
 
 // After a refresh token is rotated, the old one keeps working this long so two
 // browser tabs refreshing at the same moment don't log each other out.
@@ -846,6 +847,56 @@ router.patch("/change-password", async (req: Request, res: Response) => {
     return res.json({ message: "Password changed successfully. Please log in again." });
   } catch (err) {
     console.error("[auth] change-password error:", err);
+    return res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ─────────────────────────────────────────────
+// GET /auth/me
+// The signed-in person's role, scope and portal permissions.
+// Requires: x-user-id header (injected by the gateway after verifying the JWT)
+//
+// Reads the account fresh instead of echoing the token, so a role or
+// assignment change shows up on the next call rather than after the token
+// expires, and a deactivated or revoked account stops here with 401.
+// Names are not included: they live in user-service.
+// ─────────────────────────────────────────────
+router.get("/me", async (req: Request, res: Response) => {
+  const userId = req.headers["x-user-id"] as string;
+  if (!userId) return res.status(401).json({ error: "Unauthorized" });
+
+  try {
+    const [user] = await db
+      .select({
+        id: authUsers.id,
+        email: authUsers.email,
+        role: authUsers.role,
+        assignedState: authUsers.assignedState,
+        assignedLga: authUsers.assignedLga,
+        assignedZone: authUsers.assignedZone,
+        isCooperativeOnly: authUsers.isCooperativeOnly,
+        isActive: authUsers.isActive,
+        revokedAt: authUsers.revokedAt,
+      })
+      .from(authUsers)
+      .where(eq(authUsers.id, userId))
+      .limit(1);
+
+    if (!user || !user.isActive || user.revokedAt) {
+      return res.status(401).json({ error: "Your session is no longer valid. Please sign in again." });
+    }
+
+    res.set("Cache-Control", "no-store");
+    return res.json({
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      scope: resolveScope(user),
+      isCooperativeOnly: user.isCooperativeOnly,
+      permissions: resolvePermissions(user),
+    });
+  } catch (err) {
+    console.error("[auth] me error:", err);
     return res.status(500).json({ error: "Internal server error" });
   }
 });
