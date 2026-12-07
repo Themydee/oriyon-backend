@@ -12,6 +12,83 @@ import { MOCK_PAYMENTS_ALLOWED } from "../utils/env";
 const router = Router();
 
 // ─────────────────────────────────────────────
+// Caller scope — who may see which cooperative members
+//
+// The gateway verifies the JWT and forwards the caller's role and assignment as
+// x-user-* headers. Every member route resolves the scope here, and it fails
+// closed: a caller without a recognised role and assignment gets 403, never the
+// unfiltered list.
+//
+//   admin, sub_admin                       → every member
+//   coordinator, or trainee with an
+//   assignment (the gateway lets such a
+//   trainee through requireRole("coordinator")) → members in the assigned
+//                                            LGA, else state, else zone
+//   anything else, or no assignment        → null (caller answers 403)
+// ─────────────────────────────────────────────
+type CallerScope =
+  | { kind: "all" }
+  | { kind: "lga"; lga: string }
+  | { kind: "state"; state: string }
+  | { kind: "zone"; zone: string };
+
+const NO_SCOPE_ERROR = "Forbidden — no cooperative area is assigned to your account";
+const OUT_OF_SCOPE_ERROR = "Forbidden — member is outside your assigned area";
+
+function userHeader(req: Request, name: string): string {
+  const value = req.headers[name];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function resolveScope(req: Request): CallerScope | null {
+  const role = userHeader(req, "x-user-role");
+  if (role === "admin" || role === "sub_admin") return { kind: "all" };
+
+  if (role === "coordinator" || role === "trainee") {
+    const lga = userHeader(req, "x-user-assigned-lga");
+    const state = userHeader(req, "x-user-assigned-state");
+    const zone = userHeader(req, "x-user-assigned-zone");
+    if (lga) return { kind: "lga", lga };
+    if (state) return { kind: "state", state };
+    if (zone) return { kind: "zone", zone };
+  }
+  return null;
+}
+
+// SQL condition for list and count queries. State and zone live on the
+// cooperative, so those queries must leftJoin `cooperatives`.
+function scopeCondition(scope: CallerScope) {
+  switch (scope.kind) {
+    case "all":
+      return undefined;
+    case "lga":
+      return eq(cooperativeMembers.lga, scope.lga);
+    case "state":
+      return eq(cooperatives.state, scope.state);
+    case "zone":
+      return eq(cooperatives.zone, scope.zone);
+  }
+}
+
+// Check for single-member routes (detail, update, delete).
+async function memberInScope(
+  scope: CallerScope,
+  member: { lga: string | null; cooperativeId: string | null }
+): Promise<boolean> {
+  if (scope.kind === "all") return true;
+  if (scope.kind === "lga") return member.lga === scope.lga;
+  if (!member.cooperativeId) return false;
+
+  const [coop] = await db
+    .select({ state: cooperatives.state, zone: cooperatives.zone })
+    .from(cooperatives)
+    .where(eq(cooperatives.id, member.cooperativeId))
+    .limit(1);
+  if (!coop) return false;
+  return scope.kind === "state" ? coop.state === scope.state : coop.zone === scope.zone;
+}
+
+// ─────────────────────────────────────────────
 // GET /cooperative/check-status?identifier=<email | phone | member code>
 // Public (rate-limited at the gateway) — lets an applicant resume a saved
 // cooperative registration and pay. Returns no personal details: only
@@ -898,10 +975,8 @@ router.post("/join", async (req: Request, res: Response) => {
 // Admin only — list all cooperative members
 // ─────────────────────────────────────────────
 router.get("/members", async (req: Request, res: Response) => {
-  const role = req.headers["x-user-role"] as string;
-  const assignedLga = req.headers["x-user-assigned-lga"] as string;
-  const assignedState = req.headers["x-user-assigned-state"] as string;
-  const assignedZone = req.headers["x-user-assigned-zone"] as string;
+  const scope = resolveScope(req);
+  if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
   const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
   const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
@@ -955,15 +1030,8 @@ router.get("/members", async (req: Request, res: Response) => {
     let finalQuery = query as any;
     const conditions: any[] = [];
 
-    if (role === "coordinator") {
-      if (assignedLga) {
-        conditions.push(eq(cooperativeMembers.lga, assignedLga));
-      } else if (assignedState) {
-        conditions.push(eq(cooperatives.state, assignedState));
-      } else if (assignedZone) {
-        conditions.push(eq(cooperatives.zone, assignedZone));
-      }
-    }
+    const scopeCond = scopeCondition(scope);
+    if (scopeCond) conditions.push(scopeCond);
 
     if (search) {
       conditions.push(
@@ -1020,26 +1088,17 @@ router.get("/members", async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────
 router.get("/members/status/:status", async (req: Request, res: Response) => {
   const { status } = req.params;
-  const role = req.headers["x-user-role"] as string;
-  const assignedLga = req.headers["x-user-assigned-lga"] as string;
-  const assignedState = req.headers["x-user-assigned-state"] as string;
-  const assignedZone = req.headers["x-user-assigned-zone"] as string;
+  const scope = resolveScope(req);
+  if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
   if (status !== "active" && status !== "inactive") {
     return res.status(400).json({ error: "Invalid status value" });
   }
 
   try {
-    let conditions = [eq(cooperativeMembers.status, status)];
-    if (role === "coordinator") {
-      if (assignedLga) {
-        conditions.push(eq(cooperativeMembers.lga, assignedLga));
-      } else if (assignedState) {
-        conditions.push(eq(cooperatives.state, assignedState));
-      } else if (assignedZone) {
-        conditions.push(eq(cooperatives.zone, assignedZone));
-      }
-    }
+    const conditions = [eq(cooperativeMembers.status, status)];
+    const scopeCond = scopeCondition(scope);
+    if (scopeCond) conditions.push(scopeCond);
 
     const members = await db
       .select({
@@ -1229,8 +1288,8 @@ router.get("/members/me/payments", async (req: Request, res: Response) => {
 // Admin/Coordinator — get a single cooperative member
 // ─────────────────────────────────────────────
 router.get("/members/:id", async (req: Request, res: Response) => {
-  const role = req.headers["x-user-role"] as string;
-  const assignedLga = req.headers["x-user-assigned-lga"] as string;
+  const scope = resolveScope(req);
+  if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
   try {
     const [member] = await db
@@ -1243,8 +1302,8 @@ router.get("/members/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Member not found" });
     }
 
-    if (role === "coordinator" && assignedLga && member.lga !== assignedLga) {
-      return res.status(403).json({ error: "Forbidden — member is outside your assigned LGA" });
+    if (!(await memberInScope(scope, member))) {
+      return res.status(403).json({ error: OUT_OF_SCOPE_ERROR });
     }
 
     return res.json(member);
@@ -1262,8 +1321,8 @@ router.get("/members/:id", async (req: Request, res: Response) => {
 router.get(
   "/members/by-application/:applicationId",
   async (req: Request, res: Response) => {
-    const role = req.headers["x-user-role"] as string;
-    const assignedLga = req.headers["x-user-assigned-lga"] as string;
+    const scope = resolveScope(req);
+    if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
     try {
       const [member] = await db
@@ -1278,8 +1337,8 @@ router.get(
           .json({ error: "No cooperative record found for this application" });
       }
 
-      if (role === "coordinator" && assignedLga && member.lga !== assignedLga) {
-        return res.status(403).json({ error: "Forbidden — member is outside your assigned LGA" });
+      if (!(await memberInScope(scope, member))) {
+        return res.status(403).json({ error: OUT_OF_SCOPE_ERROR });
       }
 
       return res.json(member);
@@ -1294,8 +1353,8 @@ router.get(
 // Admin/Coordinator — update a member
 // ─────────────────────────────────────────────
 router.patch("/members/:id", async (req: Request, res: Response) => {
-  const role = req.headers["x-user-role"] as string;
-  const assignedLga = req.headers["x-user-assigned-lga"] as string;
+  const scope = resolveScope(req);
+  if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
   const schema = z.object({
     status: z.enum(["active", "inactive"]).optional(),
@@ -1322,8 +1381,8 @@ router.patch("/members/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Member not found" });
     }
 
-    if (role === "coordinator" && assignedLga && existing.lga !== assignedLga) {
-      return res.status(403).json({ error: "Forbidden — member is outside your assigned LGA" });
+    if (!(await memberInScope(scope, existing))) {
+      return res.status(403).json({ error: OUT_OF_SCOPE_ERROR });
     }
 
     const [updated] = await db
@@ -1347,8 +1406,8 @@ router.patch("/members/:id", async (req: Request, res: Response) => {
 // Admin/Coordinator — delete a member (decline manual registry)
 // ─────────────────────────────────────────────
 router.delete("/members/:id", async (req: Request, res: Response) => {
-  const role = req.headers["x-user-role"] as string;
-  const assignedLga = req.headers["x-user-assigned-lga"] as string;
+  const scope = resolveScope(req);
+  if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
   try {
     const [existing] = await db
@@ -1361,8 +1420,8 @@ router.delete("/members/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Member not found" });
     }
 
-    if (role === "coordinator" && assignedLga && existing.lga !== assignedLga) {
-      return res.status(403).json({ error: "Forbidden — member is outside your assigned LGA" });
+    if (!(await memberInScope(scope, existing))) {
+      return res.status(403).json({ error: OUT_OF_SCOPE_ERROR });
     }
 
     await db.delete(cooperativeMembers).where(eq(cooperativeMembers.id, req.params.id));
@@ -1379,50 +1438,22 @@ router.delete("/members/:id", async (req: Request, res: Response) => {
 // Admin/Coordinator — quick stats for the dashboard
 // ─────────────────────────────────────────────
 router.get("/stats", async (req: Request, res: Response) => {
-  const role = req.headers["x-user-role"] as string;
-  const assignedLga = req.headers["x-user-assigned-lga"] as string;
-  const assignedState = req.headers["x-user-assigned-state"] as string;
-  const assignedZone = req.headers["x-user-assigned-zone"] as string;
+  const scope = resolveScope(req);
+  if (!scope) return res.status(403).json({ error: NO_SCOPE_ERROR });
 
   try {
     const getStatsQuery = (status?: "active" | "inactive") => {
-      let q = db
+      const conds = [];
+      if (status) conds.push(eq(cooperativeMembers.status, status));
+      const scopeCond = scopeCondition(scope);
+      if (scopeCond) conds.push(scopeCond);
+
+      // Joined so state and zone scopes can filter on the cooperative.
+      return db
         .select({ count: count() })
-        .from(cooperativeMembers);
-
-      let conds = [];
-      if (status) {
-        conds.push(eq(cooperativeMembers.status, status));
-      }
-
-      if (role === "coordinator") {
-        if (assignedLga) {
-          conds.push(eq(cooperativeMembers.lga, assignedLga));
-          if (conds.length > 0) {
-            return q.where(and(...conds));
-          }
-          return q;
-        } else if (assignedState) {
-          let qState = db
-            .select({ count: count() })
-            .from(cooperativeMembers)
-            .leftJoin(cooperatives, eq(cooperativeMembers.cooperativeId, cooperatives.id));
-          conds.push(eq(cooperatives.state, assignedState));
-          return qState.where(and(...conds));
-        } else if (assignedZone) {
-          let qZone = db
-            .select({ count: count() })
-            .from(cooperativeMembers)
-            .leftJoin(cooperatives, eq(cooperativeMembers.cooperativeId, cooperatives.id));
-          conds.push(eq(cooperatives.zone, assignedZone));
-          return qZone.where(and(...conds));
-        }
-      }
-
-      if (conds.length > 0) {
-        return q.where(and(...conds));
-      }
-      return q;
+        .from(cooperativeMembers)
+        .leftJoin(cooperatives, eq(cooperativeMembers.cooperativeId, cooperatives.id))
+        .where(conds.length > 0 ? and(...conds) : undefined);
     };
 
     const totalQuery = getStatsQuery();
