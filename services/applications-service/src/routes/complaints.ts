@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "../index";
 import { complaints } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
+import { rejectBadEmail } from "../utils/emailCheck";
 
 const router = Router();
 
@@ -25,6 +26,7 @@ router.post("/", async (req: Request, res: Response) => {
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
+  if (await rejectBadEmail(res, parsed.data.email)) return;
 
   try {
     const randomHex = Math.floor(100000 + Math.random() * 900000).toString();

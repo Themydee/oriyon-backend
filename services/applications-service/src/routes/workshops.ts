@@ -7,6 +7,7 @@ import { z } from "zod";
 import axios from "axios";
 import { eq, and, sql, desc, or, gt, lt, inArray } from "drizzle-orm";
 import { db } from "../index";
+import { rejectBadEmail } from "../utils/emailCheck";
 import {
   workshops,
   workshopRegistrations,
@@ -110,6 +111,7 @@ router.post("/waitlist", async (req: Request, res: Response) => {
 
     const { courseTitle, courseSlug, fullName, phone, metadata } = parseResult.data;
     const email = parseResult.data.email.trim().toLowerCase();
+    if (await rejectBadEmail(res, email)) return;
 
     // Check existing registration on waitlist
     const [existing] = await db
@@ -261,6 +263,7 @@ router.post("/:slug/email-challenges", async (req: Request, res: Response) => {
   }
 
   const normalizedEmail = parsed.data.email.trim().toLowerCase();
+  if (await rejectBadEmail(res, normalizedEmail)) return;
 
   try {
     // Verify workshop status

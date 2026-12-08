@@ -23,10 +23,10 @@ import {
   repairUnscoredTimedOutSessions,
 } from "./routes/lms";
 import { masterCurriculumRouter } from "./routes/masterCurriculum";
+import { getCohortLessons } from "./services/cohortLessons";
 import statsRouter from "./routes/stats";
 import communityRouter from "./routes/community";
-import { progress, lessons, weeks } from "./db/schema";
-import { eq } from "drizzle-orm";
+import { progress } from "./db/schema";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
 
@@ -97,32 +97,45 @@ async function setupConsumers() {
       const { userId, cohortId } = payload as any;
       if (!userId || !cohortId) return;
 
-      try {
-        // Single join query to fetch all lessons and weeks for this cohort
-        const cohortLessons = await db
-          .select({
-            lessonId: lessons.id,
-            weekId: lessons.weekId,
-          })
-          .from(lessons)
-          .innerJoin(weeks, eq(lessons.weekId, weeks.id))
-          .where(eq(weeks.cohortId, cohortId));
+      // Retried in place for brief outages (safe: existing rows are never
+      // duplicated). If it still fails, the error is re-thrown so RabbitMQ
+      // moves the message to lms-service.user.enrolled.dlq instead of it
+      // being lost. Recover with audit/cohort_lesson_setup.sh.
+      const RETRY_DELAYS_MS = [2000, 5000];
+      for (let attempt = 1; ; attempt++) {
+        try {
+          // The weeks the cohort owns PLUS its attached curriculum revision —
+          // newer cohorts (e.g. Cohort 2) own no weeks, so looking only at
+          // weeks.cohort_id gave their members an empty checklist.
+          const cohortLessons = await getCohortLessons(cohortId);
 
-        if (cohortLessons.length > 0) {
-          const progressRows = cohortLessons.map((l) => ({
-            userId,
-            lessonId: l.lessonId,
-            weekId: l.weekId,
-            cohortId,
-            completed: false,
-          }));
+          if (cohortLessons.length > 0) {
+            const progressRows = cohortLessons.map((l) => ({
+              userId,
+              lessonId: l.lessonId,
+              weekId: l.weekId,
+              cohortId,
+              curriculumRevisionId: l.curriculumRevisionId,
+              completed: false,
+            }));
 
-          await db.insert(progress).values(progressRows).onConflictDoNothing();
+            await db.insert(progress).values(progressRows).onConflictDoNothing();
+          }
+
+          console.log(`[lms-service] Batch seeded ${cohortLessons.length} progress records for user ${userId} in cohort ${cohortId}`);
+          return;
+        } catch (err) {
+          const delay = RETRY_DELAYS_MS[attempt - 1];
+          if (delay === undefined) {
+            console.error(
+              `[lms-service] Seeding progress for user ${userId} in cohort ${cohortId} failed after ${attempt} attempts — sending to dead-letter queue:`,
+              err
+            );
+            throw err;
+          }
+          console.warn(`[lms-service] Seeding progress for user ${userId} failed (attempt ${attempt}), retrying in ${delay / 1000}s:`, err);
+          await new Promise((resolve) => setTimeout(resolve, delay));
         }
-
-        console.log(`[lms-service] Batch seeded ${cohortLessons.length} progress records for user ${userId} in cohort ${cohortId}`);
-      } catch (err) {
-        console.error(`[lms-service] Error seeding progress records for user ${userId}:`, err);
       }
     }
   );

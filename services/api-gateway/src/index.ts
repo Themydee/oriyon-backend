@@ -249,6 +249,19 @@ const closingRegisterLimiter = rateLimit({
   message: { error: "Too many attempts. Please wait 15 minutes and try again." },
 });
 
+// Application email verification codes — 15 requests per 15 minutes per real
+// visitor IP (sending and checking codes share it). The service also allows at
+// most 5 codes per email address per 10 minutes and 5 tries per code.
+const emailCodeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `email-code:${resolveClientIp(req)}`,
+  message: { error: "Too many verification requests. Please wait 15 minutes and try again." },
+});
+
 // 3. Public Form / Submission Limiter — 30 submissions per 15 minutes per IP
 const submissionLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -472,6 +485,24 @@ app.post(
 
 // Government ID upload for /apply (public). The service checks and stores the
 // file privately and returns only an id. The multipart body is streamed through.
+// Public: email verification for the application form (layer 4)
+app.get(
+  "/api/applications/email-challenges/config",
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+app.post(
+  ["/api/applications/email-challenges", "/api/applications/email-challenges/verify"],
+  emailCodeLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
 app.post(
   "/api/applications/id-document",
   idUploadLimiter,
@@ -1712,14 +1743,7 @@ app.get(
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
 );
-app.delete(
-  "/api/lms/quizzes/admin/attempts",
-  authenticate,
-  // Deletes EVERY quiz attempt in every cohort — full admins only.
-  requireRole("admin"),
-  keepPath,
-  createProxyMiddleware({ ...PROXY_DEFAULTS, target: LMS_SERVICE_URL, changeOrigin: true }),
-);
+// DELETE /api/lms/quizzes/admin/attempts (clear ALL attempts) was removed — EXM-02.
 app.delete(
   "/api/lms/quizzes/admin/attempts/:id",
   authenticate,
