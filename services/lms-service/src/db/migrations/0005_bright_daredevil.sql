@@ -1,1 +1,1 @@
-ALTER TABLE "weeks" ADD COLUMN "unlock_date" timestamp;
+ALTER TABLE "weeks" ADD COLUMN IF NOT EXISTS "unlock_date" timestamp;

@@ -301,6 +301,11 @@ export const examViolations = pgTable("exam_violations", {
     .references(() => examSessions.id, { onDelete: "cascade" }),
   type: violationTypeEnum("type").notNull(),
   occurredAt: timestamp("occurred_at").notNull().defaultNow(),
+  // How long the page was hidden / out of fullscreen, as reported by the page (T11).
+  durationMs: integer("duration_ms"),
+  // false = recorded only (e.g. hidden for less than hiddenIgnoreSeconds);
+  // only counted rows add to exam_sessions.violation_count.
+  counted: boolean("counted").notNull().default(true),
 });
 
 // ─── Platform Video Tutorials ───────────────────────────────────────────────

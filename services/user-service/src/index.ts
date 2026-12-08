@@ -11,6 +11,7 @@ import adminRouter from "./routes/admin";
 import idDocumentRouter from "./routes/id-document";
 import { ticketsRouter } from "./routes/tickets";
 import { chatRouter } from "./routes/chat";
+import { closingCeremonyRouter } from "./routes/closingCeremony";
 import { users, cohorts, cohortMembers, groupMembers } from "./db/schema";
 import { eq, and, sql } from "drizzle-orm";
 import { requireInternalSecret } from "./middleware/internalAuth";
@@ -63,6 +64,8 @@ app.use("/tickets", ticketsRouter);
 app.use("/api/tickets", ticketsRouter);
 app.use("/support-chat", chatRouter);
 app.use("/api/support-chat", chatRouter);
+app.use("/closing-ceremony", closingCeremonyRouter);
+app.use("/api/closing-ceremony", closingCeremonyRouter);
 
 // ─────────────────────────────────────────────
 // RABBITMQ CONSUMERS

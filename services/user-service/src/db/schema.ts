@@ -215,3 +215,30 @@ export const supportChatMessages = pgTable("support_chat_messages", {
   actionLink: jsonb("action_link"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
+
+// Closing ceremony registrations (14 December 2026). Cohort 1 members are
+// verified by picking their name from the Cohort 1 list AND giving the phone
+// number on their record; they are never eligible for Cohort 2. One
+// registration per phone number, and one per Cohort 1 member.
+export const closingCeremonyRegistrations = pgTable(
+  "closing_ceremony_registrations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    reference: varchar("reference", { length: 20 }).notNull().unique(),
+    fullName: varchar("full_name", { length: 150 }).notNull(),
+    // Last 10 digits of the Nigerian number (e.g. 8031234567)
+    phone: varchar("phone", { length: 20 }).notNull(),
+    isCohort1Member: boolean("is_cohort1_member").notNull(),
+    memberUserId: uuid("member_user_id"),
+    verified: boolean("verified").notNull().default(false),
+    // null when not eligible (Cohort 1 members)
+    willingCohort2: boolean("willing_cohort2"),
+    // e.g. answered "No" but the phone belongs to a Cohort 1 member
+    flag: text("flag"),
+    consentAt: timestamp("consent_at").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    phoneUnique: uniqueIndex("idx_ccr_phone").on(table.phone),
+  })
+);
