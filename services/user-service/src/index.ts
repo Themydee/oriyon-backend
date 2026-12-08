@@ -367,6 +367,9 @@ async function bootstrap() {
     await queryClient`ALTER TABLE groups ADD COLUMN IF NOT EXISTS trainee_capacity INTEGER DEFAULT 50 NOT NULL;`;
     await queryClient`ALTER TABLE groups ADD COLUMN IF NOT EXISTS proxy_capacity INTEGER DEFAULT 2 NOT NULL;`;
     await queryClient`ALTER TABLE group_members ADD COLUMN IF NOT EXISTS slot_type VARCHAR(20) DEFAULT 'trainee' NOT NULL;`;
+    // Personal referral codes (same as migration 0015; safe to repeat)
+    await queryClient`ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64);`;
+    await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS users_referral_code_unique ON users (referral_code);`;
     await queryClient`UPDATE cohorts SET status = 'closed', is_active = false WHERE LOWER(name) LIKE '%cohort 1%' AND status != 'closed';`;
     await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS idx_cohort_members_user_cohort ON cohort_members (user_id, cohort_id);`;
 

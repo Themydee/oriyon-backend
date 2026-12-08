@@ -7,6 +7,7 @@ import { users, cohorts, cohortMembers, groups, groupMembers, groupTrainers } fr
 import { publishEvent } from "../rabbitmq";
 import { getClientFrontendUrl } from "../utils/urlHelper";
 import { prepareIdDocumentPayload, IdDocumentError } from "../utils/idDocumentPayload";
+import { ensureReferralCode, referralRoleAllowed } from "../utils/referralCode";
 import {
   resolveTargetCohort,
   findPreviousCohort,
@@ -199,6 +200,7 @@ const userListProjection = {
   kycRejectionReason: users.kycRejectionReason,
   passportUrl: users.passportUrl,
   avatarUrl: users.avatarUrl,
+  referralCode: users.referralCode,
   createdAt: users.createdAt,
   updatedAt: users.updatedAt,
 };
@@ -251,6 +253,7 @@ function normalizeUserRow(user: any) {
     blacklistReason: user.blacklistReason || user.blacklist_reason || null,
     approvedRole: user.approvedRole || user.approved_role || null,
     specialization: user.specialization || null,
+    referralCode: user.referralCode || user.referral_code || null,
     idType,
     id_type: idType,
     // The ID file itself is never sent with a profile; admins download it from
@@ -795,6 +798,16 @@ userRouter.post("/", async (req: Request, res: Response) => {
 
     const [newUser] = await db.insert(users).values(insertData).returning();
 
+    // Personal referral link for the roles in REFERRAL_ROLES. A failure here
+    // never blocks the account: an admin can create the code later.
+    if (referralRoleAllowed(newUser.role)) {
+      try {
+        newUser.referralCode = await ensureReferralCode(newUser.id);
+      } catch (codeErr) {
+        console.error("[user-service] Referral code for new user failed:", codeErr);
+      }
+    }
+
     const baseUrl = getClientFrontendUrl(req);
     await publishEvent("user.created", {
       userId: newUser.id,
@@ -895,6 +908,105 @@ userRouter.post("/trainers/email", async (req: Request, res: Response) => {
 });
 
 // POST /users/bulk-email
+// GET /users/me/referral-code
+// The signed-in person's own referral code (null if they have none). Found by
+// the gateway's x-user-id, then by email, because a few accounts have
+// different ids in auth-service and user-service. Read-only: codes are given
+// on creation, on becoming a verifier, or by an admin.
+userRouter.get("/me/referral-code", async (req: Request, res: Response) => {
+  const caller = getCaller(req);
+  if (!caller.userId && !caller.email) return res.status(401).json({ error: "Unauthorized" });
+  try {
+    let row: { referralCode: string | null } | undefined;
+    if (caller.userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(caller.userId)) {
+      [row] = await db
+        .select({ referralCode: users.referralCode })
+        .from(users)
+        .where(eq(users.id, caller.userId))
+        .limit(1);
+    }
+    if (!row && caller.email) {
+      [row] = await db
+        .select({ referralCode: users.referralCode })
+        .from(users)
+        .where(sql`LOWER(TRIM(${users.email})) = ${caller.email}`)
+        .limit(1);
+    }
+    res.set("Cache-Control", "no-store");
+    return res.json({ referralCode: row?.referralCode ?? null });
+  } catch (err) {
+    console.error("GET /users/me/referral-code error:", err);
+    return res.status(500).json({ error: "Failed to load your referral link" });
+  }
+});
+
+// POST /users/:id/referral-code
+// Admin only. Gives an existing user a personal referral code if they don't
+// have one (only for the roles in REFERRAL_ROLES) and returns it. Never
+// replaces an existing code, so calling it twice is safe.
+userRouter.post("/:id/referral-code", async (req: Request, res: Response) => {
+  const caller = getCaller(req);
+  if (!caller.isFullAdmin) {
+    return res.status(403).json({ error: "Only an admin can create referral links" });
+  }
+  const id = req.params.id;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return res.status(400).json({ error: "Invalid user ID format" });
+  }
+  try {
+    const [target] = await db
+      .select({ id: users.id, role: users.role, referralCode: users.referralCode })
+      .from(users)
+      .where(eq(users.id, id))
+      .limit(1);
+    if (!target) return res.status(404).json({ error: "User not found" });
+    if (target.referralCode) return res.json({ referralCode: target.referralCode, created: false });
+    if (!referralRoleAllowed(target.role)) {
+      return res.status(400).json({ error: "Referral links are only given to applicant verifiers." });
+    }
+    const referralCode = await ensureReferralCode(id);
+    if (!referralCode) return res.status(500).json({ error: "Could not create a referral link. Try again." });
+    console.warn(`[user-service][audit] referral code ${referralCode} created for ${id} by ${caller.userId ?? "unknown"}`);
+    return res.status(201).json({ referralCode, created: true });
+  } catch (err) {
+    console.error(`POST /users/${id}/referral-code error:`, err);
+    return res.status(500).json({ error: "Failed to create referral link" });
+  }
+});
+
+// POST /users/referral-owners   Body: { codes: string[] } (at most 50)
+// Admin / sub-admin: who owns each referral code, for the referral counts on
+// the applications page. Codes with no owner (hand-made links) are left out.
+userRouter.post("/referral-owners", async (req: Request, res: Response) => {
+  if (!getCaller(req).isUserAdmin) {
+    return res.status(403).json({ error: "Forbidden — insufficient role" });
+  }
+  const parsed = z
+    .object({ codes: z.array(z.string().trim().min(1).max(64)).max(50) })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const codes = Array.from(new Set(parsed.data.codes.map((c) => c.toUpperCase())));
+  if (codes.length === 0) return res.json({ data: [] });
+
+  try {
+    const rows = await db
+      .select({
+        code: users.referralCode,
+        userId: users.id,
+        firstName: users.firstName,
+        lastName: users.lastName,
+        role: users.role,
+        assignedState: users.assignedState,
+      })
+      .from(users)
+      .where(inArray(users.referralCode, codes));
+    return res.json({ data: rows });
+  } catch (err) {
+    console.error("POST /users/referral-owners error:", err);
+    return res.status(500).json({ error: "Failed to look up referral owners" });
+  }
+});
+
 // POST /users/lookup-by-ids
 // Admin / internal: return minimal profile info for the given user ids.
 // Used by auth-service to check which pending logins belong to real profiles.
@@ -1427,6 +1539,16 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
     if (!updated) return res.status(404).json({ error: "User not found" });
 
     const normalized = normalizeUserRow(updated);
+
+    // Given one of the REFERRAL_ROLES (e.g. made a verifier): give them a code
+    // if they don't have one. Existing codes are never changed.
+    if (normalized && referralRoleAllowed(normalized.role) && !normalized.referralCode) {
+      try {
+        normalized.referralCode = await ensureReferralCode(normalized.id);
+      } catch (codeErr) {
+        console.error(`[user-service] Referral code for user ${normalized.id} failed:`, codeErr);
+      }
+    }
 
     await publishEvent("user.updated", {
       userId: normalized.id,
