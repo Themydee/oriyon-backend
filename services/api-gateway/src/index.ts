@@ -1342,6 +1342,29 @@ app.post(
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
+// Referral links (personal /apply?ref=CODE codes). user-service checks again.
+// /me/referral-code has two path segments, so the generic GET /api/users/:id
+// below never catches it.
+app.get(
+  "/api/users/me/referral-code",
+  authenticate,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
+app.post(
+  "/api/users/referral-owners",
+  authenticate,
+  requireRole("admin", "sub_admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
+app.post(
+  "/api/users/:id/referral-code",
+  authenticate,
+  requireRole("admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
 
 // ADMIN — aggregated results for quizzes and exams
 app.get(

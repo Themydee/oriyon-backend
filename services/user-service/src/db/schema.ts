@@ -48,9 +48,15 @@ export const users = pgTable("users", {
   avatarUrl:       text("avatar_url"),
   photo:           text("photo"),
 
+  // Personal referral code for /apply?ref=CODE (migration 0015). Given to the
+  // roles in REFERRAL_ROLES; never changed once set. See utils/referralCode.ts.
+  referralCode: varchar("referral_code", { length: 64 }),
+
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
-});
+}, (table) => ({
+  referralCodeUnique: uniqueIndex("users_referral_code_unique").on(table.referralCode),
+}));
 
 export const cohorts = pgTable("cohorts", {
   id:          uuid("id").primaryKey().defaultRandom(),
