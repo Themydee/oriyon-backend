@@ -9,6 +9,7 @@
     integer,
     jsonb,
     uniqueIndex,
+    index,
   } from "drizzle-orm/pg-core";
   import { sql } from "drizzle-orm";
 
@@ -32,6 +33,10 @@
     age: varchar("age", { length: 10 }),
     gender: varchar("gender", { length: 20 }),
     address: text("address"),
+    // State key from utils/state.ts (e.g. "oyo", "abuja (fct)"); null = unknown,
+    // needs manual review. LGA as the applicant gave it.
+    state: varchar("state", { length: 100 }),
+    lga: varchar("lga", { length: 100 }),
     hasID: varchar("has_id", { length: 10 }),
     idType: varchar("id_type", { length: 100 }),
     idDocumentUrl: text("id_document_url"),
@@ -101,11 +106,26 @@
     reference2: text("reference2"),
     understandsCredit: boolean("understands_credit").default(false),
     declarationConfirmed: boolean("declaration_confirmed").default(false),
+    // Server time when the applicant ticked the data-processing consent on /apply.
+    // Null = not recorded (applied before this column existed, or an old cached form).
+    dataProcessingConsentAt: timestamp("data_processing_consent_at"),
     refereeDeclarationConfirmed: boolean("referee_declaration_confirmed").default(false).notNull(),
     refereeDeclarationTimestamp: timestamp("referee_declaration_timestamp"),
     refereeVerificationStatus: varchar("referee_verification_status", { length: 50 }).default("pending").notNull(),
     refereeVerifiedAt: timestamp("referee_verified_at"),
     isEligibleForReview: boolean("is_eligible_for_review").default(false).notNull(),
+
+    // ── REFERRAL ──
+    // Code from /apply?ref=CODE, in capitals (utils/referral.ts); null = none or invalid.
+    referralCode: varchar("referral_code", { length: 64 }),
+
+    // ── AUTO-SHORTLIST RECORD (utils/shortlistRules.ts) ──
+    // Score and reasons from the shortlisting rules, recorded on submit, by the
+    // 10-minute check, or by scripts/backfill-shortlist-reasons. Record only:
+    // status is decided elsewhere.
+    shortlistScore: integer("shortlist_score"),
+    shortlistReasons: jsonb("shortlist_reasons"),
+    shortlistEvaluatedAt: timestamp("shortlist_evaluated_at"),
 
     // ── DESIRED TRAINEE ROLES ──
     desiredRoleOption1: varchar("desired_role_option_1", { length: 255 }),
@@ -131,6 +151,11 @@
 
     deletedAt: timestamp("deleted_at"),
 
+    // The applicant replied STOP to an SMS (migration 0024). No SMS after that.
+    smsOptedOut: boolean("sms_opted_out").notNull().default(false),
+
+    smsOptedOutAt: timestamp("sms_opted_out_at"),
+
     submittedAt: timestamp("submitted_at").notNull().defaultNow(),
 
     updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -141,6 +166,12 @@
     phoneActiveIdx: uniqueIndex("applications_phone_active_idx")
       .on(table.phone)
       .where(sql`${table.isDeleted} = false`),
+    stateStatusIdx: index("idx_applications_state_status")
+      .on(table.state, table.status)
+      .where(sql`${table.isDeleted} = false`),
+    referralCodeIdx: index("idx_applications_referral_code")
+      .on(table.referralCode)
+      .where(sql`${table.referralCode} IS NOT NULL`),
   }));
 
 
@@ -616,3 +647,144 @@ export const fundingAuditLogs = pgTable(
 
 
 
+
+// ─────────────────────────────────────────────
+// Applicant verification and export logs (migrations 0017, 0021, 0022)
+//
+// These tables are written with raw SQL in routes/applicationExport.ts and
+// routes/verification.ts. They are declared here so schema.ts describes the
+// whole database. Keep them in step with the migrations and the start-up DDL
+// in src/index.ts.
+// ─────────────────────────────────────────────
+
+// One row per CSV export, written before any data is sent (migration 0017).
+export const applicationExportLog = pgTable(
+  "application_export_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    exportedBy: varchar("exported_by", { length: 100 }),
+    exportedByEmail: varchar("exported_by_email", { length: 255 }),
+    exportedByRole: varchar("exported_by_role", { length: 50 }),
+    filters: jsonb("filters").notNull(),
+    columns: jsonb("columns").notNull(),
+    rowCount: integer("row_count").notNull().default(0),
+    outcome: varchar("outcome", { length: 20 }).notNull().default("started"),
+    error: text("error"),
+    startedAt: timestamp("started_at").notNull().defaultNow(),
+    finishedAt: timestamp("finished_at"),
+  },
+  (table) => ({
+    startedAtIdx: index("idx_application_export_log_started_at").on(table.startedAt),
+  })
+);
+
+// One row per verification list, view or history read (migration 0021).
+export const verificationAccessLog = pgTable(
+  "verification_access_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: varchar("user_id", { length: 100 }),
+    userRole: varchar("user_role", { length: 50 }),
+    action: varchar("action", { length: 20 }).notNull(),
+    applicationId: uuid("application_id"),
+    filters: jsonb("filters"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    applicationIdx: index("idx_verification_access_log_application").on(table.applicationId),
+    userCreatedIdx: index("idx_verification_access_log_user_created").on(table.userId, table.createdAt),
+  })
+);
+
+// Verification calls, insert-only (migration 0022). A correction is a new row
+// whose correctsId points at the row it replaces; each row can be corrected once.
+export const applicationVerifications = pgTable(
+  "application_verifications",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    applicationId: uuid("application_id").notNull(),
+    verifierId: varchar("verifier_id", { length: 100 }),
+    verifierEmail: varchar("verifier_email", { length: 255 }),
+    verifierRole: varchar("verifier_role", { length: 50 }),
+    attemptedAt: timestamp("attempted_at").notNull(),
+    channel: varchar("channel", { length: 50 }).notNull(),
+    attemptResult: varchar("attempt_result", { length: 20 }).notNull(),
+    scores: jsonb("scores"),
+    total: integer("total"),
+    redFlags: jsonb("red_flags"),
+    suggestedOutcome: varchar("suggested_outcome", { length: 20 }),
+    outcome: varchar("outcome", { length: 20 }),
+    outcomeReason: text("outcome_reason"),
+    notes: text("notes"),
+    rubricVersion: varchar("rubric_version", { length: 50 }).notNull(),
+    correctsId: uuid("corrects_id"),
+    source: varchar("source", { length: 20 }).notNull().default("portal"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    appCreatedIdx: index("idx_application_verifications_app_created").on(table.applicationId, table.createdAt.desc()),
+    verifierCreatedIdx: index("idx_application_verifications_verifier_created").on(table.verifierId, table.createdAt),
+    correctsIdx: uniqueIndex("idx_application_verifications_corrects")
+      .on(table.correctsId)
+      .where(sql`${table.correctsId} IS NOT NULL`),
+  })
+);
+
+// One row per application status change, insert-only (migration 0023,
+// utils/statusLog.ts).
+export const applicationStatusLog = pgTable(
+  "application_status_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    applicationId: uuid("application_id").notNull(),
+    fromStatus: varchar("from_status", { length: 30 }),
+    toStatus: varchar("to_status", { length: 30 }),
+    action: varchar("action", { length: 20 }).notNull(),
+    source: varchar("source", { length: 30 }).notNull(),
+    actorId: varchar("actor_id", { length: 100 }),
+    actorEmail: varchar("actor_email", { length: 255 }),
+    actorRole: varchar("actor_role", { length: 50 }),
+    note: text("note"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    appCreatedIdx: index("idx_application_status_log_app_created").on(table.applicationId, table.createdAt),
+  })
+);
+
+// Every message sent (or deliberately not sent) to an applicant: status SMS,
+// missed-call SMS, direct and bulk email (migration 0024,
+// messaging/applicantMessages.ts). Rows are never deleted; only the delivery
+// fields change when the provider reports back.
+export const applicantMessages = pgTable(
+  "applicant_messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    applicationId: uuid("application_id").notNull(),
+    channel: varchar("channel", { length: 20 }).notNull(),
+    template: varchar("template", { length: 50 }).notNull(),
+    // Stops the same message going twice (retries, double clicks). Null for email.
+    dedupeKey: varchar("dedupe_key", { length: 150 }),
+    batchId: uuid("batch_id"),
+    recipientMasked: varchar("recipient_masked", { length: 255 }),
+    subject: varchar("subject", { length: 255 }),
+    status: varchar("status", { length: 20 }).notNull(),
+    skipReason: varchar("skip_reason", { length: 30 }),
+    provider: varchar("provider", { length: 30 }),
+    providerMessageId: varchar("provider_message_id", { length: 150 }),
+    error: text("error"),
+    statusLogId: uuid("status_log_id"),
+    sentById: varchar("sent_by_id", { length: 100 }),
+    sentByEmail: varchar("sent_by_email", { length: 255 }),
+    deliveredAt: timestamp("delivered_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    appCreatedIdx: index("idx_applicant_messages_app_created").on(table.applicationId, table.createdAt),
+    dedupeIdx: uniqueIndex("idx_applicant_messages_dedupe")
+      .on(table.dedupeKey)
+      .where(sql`${table.dedupeKey} IS NOT NULL`),
+    providerIdIdx: index("idx_applicant_messages_provider_id").on(table.providerMessageId),
+  })
+);

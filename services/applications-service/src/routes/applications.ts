@@ -1,5 +1,5 @@
 import { Router, Request, Response } from "express";
-import { eq, and, sql, count, inArray } from "drizzle-orm";
+import { eq, and, sql, count, inArray, isNull, asc, desc } from "drizzle-orm";
 import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
 import postgres from "postgres";
@@ -18,6 +18,20 @@ import {
   issueApplicationEmailCode,
   verifyApplicationEmailCode,
 } from "../services/applicationEmailVerification";
+import { normalizeState, cleanLga } from "../utils/state";
+import { normalizeReferralCode } from "../utils/referral";
+import { evaluateShortlist, parseJsonArray } from "../utils/shortlistRules";
+import { buildApplicationFilters, withStatus, ogbomosoSql } from "../utils/applicationFilters";
+import { actorFrom, logStatusChanges, logStatusChangesSafely } from "../utils/statusLog";
+import { applicationStatusLog } from "../db/schema";
+import {
+  sendStatusSms,
+  logQueuedEmails,
+  isStopReply,
+  optOutApplicantsByPhone,
+  applyDeliveryReceipt,
+  listApplicantMessages,
+} from "../messaging/applicantMessages";
 
 const router = Router();
 
@@ -33,6 +47,18 @@ async function revertApplicationUpdate(
     revert[key] = current[key] ?? null;
   }
   await db.update(applications).set(revert as any).where(eq(applications.id, id));
+  if ("status" in updatePayload && updatePayload.status !== current.status) {
+    await logStatusChangesSafely([
+      {
+        applicationId: id,
+        fromStatus: updatePayload.status,
+        toStatus: current.status,
+        action: "reverted",
+        source: "system",
+        note: "The follow-up event could not be sent, so the change was undone.",
+      },
+    ]);
+  }
 }
 
 // ─────────────────────────────────────────────
@@ -48,6 +74,12 @@ const submitSchema = z.object({
   age: z.string().optional(),
   gender: z.string().optional(),
   address: z.string().optional(),
+  // Picked from dropdowns on /apply; stored as a state key (utils/state.ts).
+  state: z.string().max(100).optional(),
+  lga: z.string().max(100).optional(),
+  // From /apply?ref=CODE. Not validated here so a bad code can't block the
+  // application; normalizeReferralCode() keeps it only if it is valid.
+  referralCode: z.string().max(200).optional().nullable(),
   hasID: z.string().optional(),
   businessName: z.string().optional(),
   isCoop: z.string().optional(),
@@ -91,6 +123,9 @@ const submitSchema = z.object({
   reference2: z.string().optional(),
   understandsCredit: z.boolean().optional(),
   declarationConfirmed: z.boolean().optional(),
+  // Ticked on /apply. Stored as the server's time, never a time from the browser.
+  // Not required yet: an old cached form may not send it (see the warning below).
+  agreesToDataProcessing: z.boolean().optional(),
   refereeDeclarationConfirmed: z.boolean().optional(),
   referee1Name: z.string().optional(),
   referee1Phone: z.string().optional(),
@@ -135,7 +170,20 @@ const updateSchema = z.object({
   approvedRole: z.string().optional().nullable(),
   kycStatus: z.string().optional().nullable(),
   kycRejectionReason: z.string().optional().nullable(),
+  // For fixing rows on the state backfill's manual-review list. "" or null clears.
+  state: z.string().max(100).optional().nullable(),
+  lga: z.string().max(100).optional().nullable(),
+  // The updatedAt the admin page loaded. If the application was saved since,
+  // the PATCH is refused (409) instead of overwriting someone else's change.
+  // Not stored. Optional, so older pages keep working.
+  expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
 });
+
+// updated_at is stored as UTC wall time (Drizzle writes ISO strings); the page
+// has it at millisecond precision, so compare at that precision.
+function sameUpdatedAt(iso: string) {
+  return sql`date_trunc('milliseconds', ${applications.updatedAt}) = (${iso}::timestamptz AT TIME ZONE 'UTC')`;
+}
 
 const allowedTransitions: Record<string, string[]> = {
   pending: ["pending", "shortlisted", "approved", "rejection_review", "rejected", "archived"],
@@ -147,72 +195,8 @@ const allowedTransitions: Record<string, string[]> = {
 };
 
 // ─────────────────────────────────────────────
-// AUTOMATED SELECTION CRITERIA ENGINE (v2.2.2)
+// AUTOMATED SELECTION CRITERIA ENGINE (v2.2.2): see utils/shortlistRules.ts
 // ─────────────────────────────────────────────
-function evaluateAutoShortlist(app: z.infer<typeof submitSchema>): boolean {
-  // 1. AGE ELIGIBILITY GATE (Pass/Fail: 18 - 40)
-  if (app.age) {
-    const ageNum = parseInt(app.age, 10);
-    if (!isNaN(ageNum) && (ageNum < 18 || ageNum > 40)) return false;
-  }
-
-  // 2. RESIDENCY GATE (Pass/Fail: Pilot States Only)
-  const pilotStates = ["oyo", "edo", "kwara", "fct", "abuja"];
-  const addressString = (app.address || "").toLowerCase();
-  const matchesPilotState = pilotStates.some((state) => addressString.includes(state));
-  if (!matchesPilotState) return false;
-
-  let totalScore = 0;
-
-  // 3. VULNERABILITY OR MARGINALIZATION SCORING (Max 20 Points)
-  const detailsText = `${app.whyJoin || ""} ${app.dependantsDetail || ""}`.toLowerCase();
-  if (detailsText.includes("widow") && (detailsText.includes("defense") || detailsText.includes("military") || detailsText.includes("soldier"))) {
-    totalScore += 8;
-  }
-
-  if ((app.isBreadwinner === "yes" || app.isBreadwinner === "true") && (app.hasDependants === "yes" || app.hasDependants === "true")) {
-    totalScore += 5;
-  }
-
-  if (detailsText.includes("orphan") || detailsText.includes("orphaned")) {
-    totalScore += 5;
-  }
-
-  // 4. EDUCATION LEVEL & DIGITAL INFRASTRUCTURE SCORING (Max 15 Points)
-  const isAnimalScience = ["animal science", "animal husbandry"].some((field) =>
-    (app.fieldOfStudy || "").toLowerCase().includes(field)
-  );
-  if (isAnimalScience) {
-    totalScore += 10;
-  } else if (app.educationLevel && ["secondary", "diploma"].some((l) => app.educationLevel!.toLowerCase().includes(l))) {
-    totalScore += 5;
-  }
-
-  const deviceList = app.devices || [];
-  const hasSmartphone = deviceList.some((d) => d.toLowerCase().includes("smartphone") || d.toLowerCase().includes("phone"));
-  if (hasSmartphone || app.isDigitallyLiterate === "yes" || app.internetUsage === "daily") {
-    totalScore += 5;
-  }
-
-  // 5. EXISTING LIVESTOCK INVOLVEMENT (Max 15 Points)
-  if (app.ownsGoatFarm === "yes" || app.ownsGoatFarm === "true" || app.hasGoatExperience === "yes") {
-    totalScore += 10;
-    const rating = parseInt(app.goatExperienceRating || "0", 10);
-    if (rating >= 3) totalScore += 5;
-  }
-
-  // 6. COMMITMENT TO TRAINING (Max 15 Points)
-  if (app.committedFullTraining === "yes" || app.committedFullTraining === "true" || app.declarationConfirmed === true) {
-    totalScore += 15;
-  }
-
-  // 7. COMMUNITY LEADERSHIP POTENTIAL (Max 10 Points)
-  if (app.isCoop === "yes" || app.isCommunityMember === "yes") {
-    totalScore += 10;
-  }
-
-  return totalScore >= 25;
-}
 
 
 
@@ -416,7 +400,16 @@ router.post("/", async (req: Request, res: Response) => {
       .limit(1);
     const hasNameMatch = Boolean(dupName);
 
-    const passesAutoShortlist = evaluateAutoShortlist(parsed.data);
+    if (parsed.data.agreesToDataProcessing !== true) {
+      console.warn("[POST /applications] No data-processing consent sent (old form?); saved without a consent time.");
+    }
+
+    if (parsed.data.referralCode && !normalizeReferralCode(parsed.data.referralCode)) {
+      console.warn("[POST /applications] Invalid referral code ignored (application saved without one).");
+    }
+
+    const shortlistResult = evaluateShortlist(parsed.data, "submission");
+    const passesAutoShortlist = shortlistResult.passed;
     const calculatedStatus: ApplicationStatus = passesAutoShortlist ? "shortlisted" : "pending";
 
     const {
@@ -452,6 +445,14 @@ router.post("/", async (req: Request, res: Response) => {
       idFilename: hasDocFile ? `id-document.${idDocumentExt(idDocumentMeta!.mimeType)}` : undefined,
       idMimeType: idDocumentMeta?.mimeType,
       idUploadedAt: hasDocFile ? new Date() : undefined,
+      // "Other" or an unknown value is stored as null and shows up for manual review.
+      state: normalizeState(parsed.data.state) ?? undefined,
+      lga: cleanLga(parsed.data.lga) ?? undefined,
+      referralCode: normalizeReferralCode(parsed.data.referralCode) ?? undefined,
+      dataProcessingConsentAt: parsed.data.agreesToDataProcessing === true ? new Date() : undefined,
+      shortlistScore: shortlistResult.score,
+      shortlistReasons: shortlistResult,
+      shortlistEvaluatedAt: new Date(),
     };
 
     // Claim the upload first: an id can only ever be attached to one application.
@@ -479,6 +480,10 @@ router.post("/", async (req: Request, res: Response) => {
       }
       throw insertErr;
     }
+
+    await logStatusChangesSafely([
+      { applicationId: application.id, fromStatus: null, toStatus: application.status, action: "created", source: "submit" },
+    ]);
 
     // Initiate automated referee verification
     try {
@@ -533,10 +538,41 @@ router.post("/", async (req: Request, res: Response) => {
 
 // ─────────────────────────────────────────────
 // AUTO-SHORTLIST BATCH RUNNER (Optimized projection & batch update)
+//
+// Default: one batch of up to 200 pending applications per run, as before.
+// AUTO_SHORTLIST_FULL_SCAN=true: every pending application, oldest first, in
+// batches of 200 (at most AUTO_SHORTLIST_MAX_BATCHES per run). Turn it on only
+// after checking the backfill report ("pending but passing"): it can shortlist
+// many waiting applicants at once, and each gets the shortlisted email.
 // ─────────────────────────────────────────────
+const AUTO_SHORTLIST_MAX_BATCHES = 50;
+
 export async function runAutoShortlistCheck(batchLimit = 200) {
+  if (process.env.AUTO_SHORTLIST_FULL_SCAN !== "true") {
+    const r = await runAutoShortlistBatch(batchLimit, null, false);
+    return { totalPendingScanned: r.scanned, automaticallyShortlistedCount: r.shortlisted };
+  }
+
+  let after: { ts: string; id: string } | null = null;
+  let scanned = 0;
+  let shortlisted = 0;
+  for (let i = 0; i < AUTO_SHORTLIST_MAX_BATCHES; i++) {
+    const r: Awaited<ReturnType<typeof runAutoShortlistBatch>> = await runAutoShortlistBatch(batchLimit, after, true);
+    scanned += r.scanned;
+    shortlisted += r.shortlisted;
+    if (r.scanned < batchLimit || !r.last) break;
+    after = r.last;
+  }
+  return { totalPendingScanned: scanned, automaticallyShortlistedCount: shortlisted };
+}
+
+async function runAutoShortlistBatch(
+  batchLimit: number,
+  after: { ts: string; id: string } | null,
+  ordered: boolean
+): Promise<{ scanned: number; shortlisted: number; last: { ts: string; id: string } | null }> {
   try {
-    const activePendingApplications = await db
+    let query = db
       .select({
         id: applications.id,
         email: applications.email,
@@ -562,46 +598,79 @@ export async function runAutoShortlistCheck(batchLimit = 200) {
         isCommunityMember: applications.isCommunityMember,
         biggestChallenge: applications.biggestChallenge,
         hasAccess: applications.hasAccess,
+        shortlistEvaluatedAt: applications.shortlistEvaluatedAt,
+        // Keyset cursor at full precision (full scan only).
+        cursorTs: sql<string>`${applications.submittedAt}::text`,
       })
       .from(applications)
       .where(
         and(
           eq(applications.status, "pending"),
-          eq(applications.isDeleted, false)
+          eq(applications.isDeleted, false),
+          // Never undo an admin's decision: once an admin has changed an
+          // application (e.g. moved it back to pending), this check leaves it alone.
+          isNull(applications.reviewedBy),
+          after ? sql`(${applications.submittedAt}, ${applications.id}) > (${after.ts}::timestamp, ${after.id}::uuid)` : undefined
         )
       )
-      .limit(batchLimit);
+      .$dynamic();
+    if (ordered) query = query.orderBy(asc(applications.submittedAt), asc(applications.id));
+    const activePendingApplications = await query.limit(batchLimit);
 
     if (activePendingApplications.length === 0) {
-      return {
-        totalPendingScanned: 0,
-        automaticallyShortlistedCount: 0,
-      };
+      return { scanned: 0, shortlisted: 0, last: null };
     }
+    const lastRow = activePendingApplications[activePendingApplications.length - 1];
+    let shortlistedCount = 0;
 
     const qualifying: typeof activePendingApplications = [];
 
     for (const app of activePendingApplications) {
-      const typedPayload = {
-        ...app,
-        devices: app.devices ? JSON.parse(app.devices) : [],
-        biggestChallenge: app.biggestChallenge ? JSON.parse(app.biggestChallenge) : [],
-        hasAccess: app.hasAccess ? JSON.parse(app.hasAccess) : [],
-      } as unknown as z.infer<typeof submitSchema>;
+      const result = evaluateShortlist({ ...app, devices: parseJsonArray(app.devices) }, "scheduled_check");
 
-      if (evaluateAutoShortlist(typedPayload)) {
+      // Record the reasons once per application (not on every 10-minute run).
+      if (!app.shortlistEvaluatedAt) {
+        await db
+          .update(applications)
+          .set({ shortlistScore: result.score, shortlistReasons: result, shortlistEvaluatedAt: new Date() })
+          .where(eq(applications.id, app.id));
+      }
+
+      if (result.passed) {
         qualifying.push(app);
       }
     }
 
     if (qualifying.length > 0) {
       const qualifyingIds = qualifying.map((q) => q.id);
-      await db
-        .update(applications)
-        .set({ status: "shortlisted" as any, updatedAt: new Date() })
-        .where(inArray(applications.id, qualifyingIds));
+      // Only rows still pending and untouched by an admin; the log lists exactly those.
+      const changed = await db.transaction(async (tx) => {
+        const rows = await tx
+          .update(applications)
+          .set({ status: "shortlisted" as any, updatedAt: new Date() })
+          .where(
+            and(
+              inArray(applications.id, qualifyingIds),
+              eq(applications.status, "pending"),
+              isNull(applications.reviewedBy)
+            )
+          )
+          .returning({ id: applications.id });
+        await logStatusChanges(
+          tx,
+          rows.map((r) => ({
+            applicationId: r.id,
+            fromStatus: "pending",
+            toStatus: "shortlisted",
+            action: "status_change" as const,
+            source: "auto_shortlist" as const,
+          }))
+        );
+        return new Set(rows.map((r) => r.id));
+      });
+      shortlistedCount = changed.size;
 
-      for (const app of qualifying) {
+      for (const app of qualifying.filter((q) => changed.has(q.id))) {
         publishEvent("application.shortlisted", {
           applicationId: app.id,
           email: app.email,
@@ -613,8 +682,9 @@ export async function runAutoShortlistCheck(batchLimit = 200) {
     }
 
     return {
-      totalPendingScanned: activePendingApplications.length,
-      automaticallyShortlistedCount: qualifying.length,
+      scanned: activePendingApplications.length,
+      shortlisted: shortlistedCount,
+      last: { ts: lastRow.cursorTs, id: lastRow.id },
     };
   } catch (err) {
     console.error("[Auto Shortlist Check Error]:", err);
@@ -640,71 +710,46 @@ router.post("/auto-shortlist-existing", async (_req: Request, res: Response) => 
 // ─────────────────────────────────────────────
 // GET /applications — Admin Only View List (Paginated)
 // ─────────────────────────────────────────────
+// Every track name in use, for the list's track filter. Cached briefly: it
+// scans the table and rarely changes.
+let trackOptionsCache: { at: number; values: string[] } | null = null;
+async function loadTrackOptions(): Promise<string[]> {
+  if (trackOptionsCache && Date.now() - trackOptionsCache.at < 5 * 60 * 1000) return trackOptionsCache.values;
+  try {
+    const result: any = await db.execute(sql`
+      SELECT DISTINCT TRIM(t) AS t FROM (
+        SELECT desired_role_option1 AS t FROM applications WHERE is_deleted = false
+        UNION SELECT desired_role_option2 FROM applications WHERE is_deleted = false
+        UNION SELECT approved_role FROM applications WHERE is_deleted = false
+      ) tracks
+      WHERE t IS NOT NULL AND TRIM(t) <> ''
+      ORDER BY 1
+      LIMIT 200
+    `);
+    const values = ((result?.rows ?? result ?? []) as any[]).map((r) => String(r.t));
+    trackOptionsCache = { at: Date.now(), values };
+    return values;
+  } catch (err) {
+    console.error("[GET /applications] track options error:", err);
+    return trackOptionsCache?.values ?? [];
+  }
+}
+
 router.get("/", async (req: Request, res: Response) => {
   try {
-    const { page, limit, status, search, cohortId, site } = req.query;
+    const { page, limit } = req.query;
 
     const p = Math.max(1, parseInt(String(page || 1), 10) || 1);
     const l = Math.min(200, Math.max(1, parseInt(String(limit || 50), 10) || 50));
     const offset = (p - 1) * l;
 
-    const conditionsBase = [eq(applications.isDeleted, false)];
+    // All filters in the database (utils/applicationFilters.ts); the export uses the same ones.
+    const built = buildApplicationFilters(req.query as Record<string, unknown>);
+    if (!built.ok) return res.status(400).json({ error: built.error });
+    const filters = built.filters;
 
-    if (cohortId && cohortId !== "all") {
-      conditionsBase.push(eq(applications.cohortId, String(cohortId)));
-    }
-
-    // ?site= training site picked on /apply: "unassigned", or a comma-separated
-    // list of values the site may be stored under (id, name, code), case-insensitive.
-    if (typeof site === "string" && site.trim() && site !== "all") {
-      if (site === "unassigned") {
-        conditionsBase.push(sql`(${applications.trainingSiteId} IS NULL OR TRIM(${applications.trainingSiteId}) = '')`);
-      } else {
-        const siteValues = site
-          .split(",")
-          .map((v) => v.trim().toLowerCase())
-          .filter((v) => v && v.length <= 100)
-          .slice(0, 10);
-        if (siteValues.length) {
-          conditionsBase.push(inArray(sql`LOWER(TRIM(${applications.trainingSiteId}))`, siteValues));
-        }
-      }
-    }
-
-    if (search) {
-      const rawSearch = String(search).trim().toLowerCase();
-      const searchTerms = rawSearch.split(/\s+/).filter(Boolean);
-
-      if (searchTerms.length > 0) {
-        const termConditions = searchTerms.map((term) => {
-          const q = `%${term}%`;
-          return sql`(
-            LOWER(${applications.firstName}) LIKE ${q} OR
-            LOWER(${applications.lastName}) LIKE ${q} OR
-            LOWER(${applications.email}) LIKE ${q} OR
-            LOWER(${applications.phone}) LIKE ${q} OR
-            LOWER(COALESCE(${applications.businessName}, '')) LIKE ${q} OR
-            LOWER(COALESCE(${applications.institution}, '')) LIKE ${q}
-          )`;
-        });
-
-        const fullQ = `%${rawSearch}%`;
-        const combinedNameCondition = sql`(
-          LOWER(CONCAT(${applications.firstName}, ' ', ${applications.lastName})) LIKE ${fullQ} OR
-          LOWER(CONCAT(${applications.lastName}, ' ', ${applications.firstName})) LIKE ${fullQ}
-        )`;
-
-        conditionsBase.push(sql`(${and(...termConditions)} OR ${combinedNameCondition})`);
-      }
-    }
-
-    const conditions = [...conditionsBase];
-    if (status && status !== "all") {
-      conditions.push(eq(applications.status, String(status) as any));
-    }
-
-    const whereClause = and(...conditions);
-    const baseWhereClause = and(...conditionsBase);
+    const whereClause = and(...withStatus(filters));
+    const baseWhereClause = and(...filters.base);
 
     const [countRes] = await db
       .select({ total: count() })
@@ -735,7 +780,11 @@ router.get("/", async (req: Request, res: Response) => {
       .select()
       .from(applications)
       .where(whereClause)
-      .orderBy(applications.submittedAt)
+      .orderBy(
+        ...(filters.ogbomosoFirst ? [desc(ogbomosoSql)] : []),
+        asc(applications.submittedAt),
+        asc(applications.id)
+      )
       .limit(l)
       .offset(offset);
 
@@ -749,6 +798,7 @@ router.get("/", async (req: Request, res: Response) => {
       limit: l,
       totalPages: Math.ceil(total / l),
       statusCounts,
+      trackOptions: await loadTrackOptions(),
     });
   } catch (err) {
     console.error("[GET /applications] Drizzle query error, using raw fallback:", err);
@@ -808,6 +858,54 @@ router.get("/admin/analytics", async (req: Request, res: Response) => {
 });
 
 // ─────────────────────────────────────────────
+// ADMIN — Referral counts
+// GET /applications/referrals/summary?from=YYYY-MM-DD&to=YYYY-MM-DD
+// One row per referral code: total applications and counts per status.
+// Dates filter on submitted_at; "to" is inclusive. Codes only, no personal data.
+// ─────────────────────────────────────────────
+router.get("/referrals/summary", async (req: Request, res: Response) => {
+  const role = String(req.headers["x-user-role"] || "").toLowerCase();
+  if (role !== "admin") {
+    return res.status(403).json({ error: "Only admins can view referral counts." });
+  }
+
+  const DATE = /^\d{4}-\d{2}-\d{2}$/;
+  const from = typeof req.query.from === "string" && req.query.from ? req.query.from : null;
+  const to = typeof req.query.to === "string" && req.query.to ? req.query.to : null;
+  if ((from && !DATE.test(from)) || (to && !DATE.test(to))) {
+    return res.status(400).json({ error: "from and to must be dates in the form YYYY-MM-DD." });
+  }
+
+  try {
+    const conditions = [eq(applications.isDeleted, false), sql`${applications.referralCode} IS NOT NULL`];
+    if (from) conditions.push(sql`${applications.submittedAt} >= ${from}::date`);
+    if (to) conditions.push(sql`${applications.submittedAt} < (${to}::date + INTERVAL '1 day')`);
+
+    const rows = await db
+      .select({ code: applications.referralCode, status: applications.status, count: count() })
+      .from(applications)
+      .where(and(...conditions))
+      .groupBy(applications.referralCode, applications.status);
+
+    const byCode = new Map<string, { code: string; total: number; byStatus: Record<string, number> }>();
+    for (const r of rows) {
+      if (!r.code) continue;
+      const entry = byCode.get(r.code) ?? { code: r.code, total: 0, byStatus: {} };
+      const n = Number(r.count || 0);
+      entry.byStatus[r.status] = n;
+      entry.total += n;
+      byCode.set(r.code, entry);
+    }
+    const codes = [...byCode.values()].sort((a, b) => b.total - a.total || a.code.localeCompare(b.code));
+
+    return res.json({ from, to, codes });
+  } catch (err) {
+    console.error("[GET /applications/referrals/summary] error:", err);
+    return res.status(500).json({ error: "Failed to load referral counts" });
+  }
+});
+
+// ─────────────────────────────────────────────
 // GET /applications/status/:status
 // ─────────────────────────────────────────────
 router.get("/status/:status", async (req: Request, res: Response) => {
@@ -824,28 +922,29 @@ router.get("/status/:status", async (req: Request, res: Response) => {
     return res.status(400).json({ error: "Invalid status" });
   }
 
+  // Paginated (it used to return every row): ?page= (from 1) and ?limit=
+  // (default 200, at most 500). Still a plain array; the total is in the
+  // X-Total-Count header.
+  const page = Math.max(1, parseInt(String(req.query.page || 1), 10) || 1);
+  const limit = Math.min(500, Math.max(1, parseInt(String(req.query.limit || 200), 10) || 200));
+  const where = and(eq(applications.status, req.params.status as any), eq(applications.isDeleted, false));
+
   try {
+    const [{ total }] = await db.select({ total: count() }).from(applications).where(where);
     const result = await db
       .select()
       .from(applications)
-      .where(
-        and(
-          eq(applications.status, req.params.status as any),
-          eq(applications.isDeleted, false)
-        )
-      )
-      .orderBy(applications.submittedAt);
+      .where(where)
+      .orderBy(asc(applications.submittedAt), asc(applications.id))
+      .limit(limit)
+      .offset((page - 1) * limit);
 
+    res.set("X-Total-Count", String(Number(total || 0)));
+    res.set("Access-Control-Expose-Headers", "X-Total-Count");
     return res.json(result.map(parseArrayFields));
   } catch (err) {
-    console.error("[GET /applications/status] error, running fallback:", err);
-    try {
-      const rawRes: any = await db.execute(sql`SELECT * FROM applications WHERE status = ${req.params.status} AND is_deleted = false ORDER BY submitted_at ASC`);
-      const rows = (rawRes?.rows || rawRes || []) as any[];
-      return res.json(rows.map(parseArrayFields));
-    } catch {
-      return res.status(500).json({ error: "Failed to fetch applications" });
-    }
+    console.error("[GET /applications/status] error:", err);
+    return res.status(500).json({ error: "Failed to fetch applications" });
   }
 });
 
@@ -868,7 +967,30 @@ router.get("/:id", async (req: Request, res: Response) => {
     if (!application)
       return res.status(404).json({ error: "Application not found" });
 
-    return res.json(parseArrayFields(application));
+    // Who changed the status, and when (utils/statusLog.ts). Newest first.
+    let statusHistory: unknown[] = [];
+    try {
+      statusHistory = await db
+        .select({
+          fromStatus: applicationStatusLog.fromStatus,
+          toStatus: applicationStatusLog.toStatus,
+          action: applicationStatusLog.action,
+          source: applicationStatusLog.source,
+          actorId: applicationStatusLog.actorId,
+          actorEmail: applicationStatusLog.actorEmail,
+          actorRole: applicationStatusLog.actorRole,
+          note: applicationStatusLog.note,
+          createdAt: applicationStatusLog.createdAt,
+        })
+        .from(applicationStatusLog)
+        .where(eq(applicationStatusLog.applicationId, application.id))
+        .orderBy(desc(applicationStatusLog.createdAt))
+        .limit(50);
+    } catch (historyErr) {
+      console.error("[GET /applications/:id] status history error:", historyErr);
+    }
+
+    return res.json({ ...parseArrayFields(application), statusHistory });
   } catch (err) {
     console.error("[GET /applications/:id] error, running fallback:", err);
     try {
@@ -886,20 +1008,29 @@ router.get("/:id", async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────
 // POST /applications/bulk-email — Send Bulk Email to Applicants
 // ─────────────────────────────────────────────
+//
+// Either { status } (the old form: everyone in one status) or { filters }:
+// the same query values the list page sends (state, verification, search…),
+// read by the same filter builder, so "send to these" means what the admin sees.
+// { dryRun: true } only counts. A real send may carry expectedCount (from the
+// dry run); if the number has changed since, nothing is sent (409).
+const BULK_EMAIL_MAX = 2000;
+
 router.post("/bulk-email", async (req: Request, res: Response) => {
-  const bulkEmailSchema = z.object({
-    status: z.enum([
-      "all",
-      "pending",
-      "shortlisted",
-      "approved",
-      "rejection_review",
-      "rejected",
-      "archived",
-    ]),
-    subject: z.string().min(1, "Subject is required"),
-    body: z.string().min(1, "Message body is required"),
-  });
+  const bulkEmailSchema = z
+    .object({
+      status: z
+        .enum(["all", "pending", "shortlisted", "approved", "rejection_review", "rejected", "archived"])
+        .optional(),
+      filters: z.record(z.string(), z.string().max(200)).optional(),
+      subject: z.string().trim().max(200).optional(),
+      body: z.string().max(20000).optional(),
+      dryRun: z.boolean().optional(),
+      expectedCount: z.number().int().min(0).optional(),
+    })
+    .refine((v) => v.status || v.filters, { message: "Choose who to send to (status or filters)." })
+    .refine((v) => v.dryRun || (v.subject && v.subject.length > 0), { message: "Subject is required", path: ["subject"] })
+    .refine((v) => v.dryRun || (v.body && v.body.trim().length > 0), { message: "Message body is required", path: ["body"] });
 
   const parsed = bulkEmailSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -907,41 +1038,104 @@ router.post("/bulk-email", async (req: Request, res: Response) => {
   }
 
   try {
-    const { status, subject, body } = parsed.data;
+    const { status, filters, dryRun, expectedCount } = parsed.data;
 
-    let queryConditions = [eq(applications.isDeleted, false)];
-    if (status !== "all") {
-      queryConditions.push(eq(applications.status, status as any));
+    // Paging and sort values mean nothing here.
+    const query: Record<string, unknown> = filters
+      ? Object.fromEntries(Object.entries(filters).filter(([k]) => !["page", "limit", "sort"].includes(k)))
+      : { status };
+    const built = buildApplicationFilters(query);
+    if (!built.ok) return res.status(400).json({ error: built.error });
+    const whereClause = and(...withStatus(built.filters));
+
+    const [countRes] = await db.select({ total: count() }).from(applications).where(whereClause);
+    const total = Number(countRes?.total || 0);
+
+    if (dryRun) {
+      return res.json({ count: total, max: BULK_EMAIL_MAX, filters: built.filters.summary });
     }
-
-    const targets = await db
-      .select()
-      .from(applications)
-      .where(and(...queryConditions));
-
-    if (targets.length === 0) {
+    if (total === 0) {
       return res.status(404).json({ error: "No applicants found matching criteria." });
     }
-
-    // Publish event for each target to be processed by notifications service
-    for (const app of targets) {
-      await publishEvent("application.custom_email_requested", {
-        applicationId: app.id,
-        email: app.email,
-        firstName: app.firstName,
-        lastName: app.lastName,
-        subject,
-        body,
+    if (total > BULK_EMAIL_MAX) {
+      return res.status(400).json({
+        error: `This would email ${total} applicants. The limit is ${BULK_EMAIL_MAX} at a time — narrow the filters (for example by state) and send in parts.`,
+        count: total,
+      });
+    }
+    if (expectedCount !== undefined && expectedCount !== total) {
+      return res.status(409).json({
+        error: `The number of applicants matching these filters has changed (${expectedCount} → ${total}). Nothing was sent. Check the number and send again.`,
+        code: "count_changed",
+        count: total,
       });
     }
 
+    const subject = parsed.data.subject!;
+    const body = parsed.data.body!;
+    const targets = await db
+      .select({ id: applications.id, email: applications.email, firstName: applications.firstName, lastName: applications.lastName })
+      .from(applications)
+      .where(whereClause)
+      .orderBy(asc(applications.submittedAt), asc(applications.id));
+
+    // Publish event for each target to be processed by notifications service
+    const queued: Array<{ applicationId: string; email: string | null }> = [];
+    let failed = 0;
+    for (const app of targets) {
+      try {
+        await publishEvent("application.custom_email_requested", {
+          applicationId: app.id,
+          email: app.email,
+          firstName: app.firstName,
+          lastName: app.lastName,
+          subject,
+          body,
+        });
+        queued.push({ applicationId: app.id, email: app.email });
+      } catch (pubErr) {
+        failed++;
+        console.error(`[POST /applications/bulk-email] Could not queue email for ${app.id}:`, pubErr);
+      }
+    }
+
+    const batchId = uuidv4();
+    try {
+      await logQueuedEmails(queued, { template: "bulk_email", subject, batchId, actor: actorFrom(req) });
+    } catch (logErr) {
+      console.error(`[POST /applications/bulk-email] Emails queued but the message log failed (batch ${batchId}):`, logErr);
+    }
+
+    if (queued.length === 0) {
+      return res.status(503).json({ error: "The emails could not be queued. Nothing was sent — please try again in a minute." });
+    }
+
     return res.json({
-      message: `Bulk email successfully queued for ${targets.length} applicants.`,
-      count: targets.length,
+      message: failed
+        ? `Bulk email queued for ${queued.length} applicants; ${failed} could not be queued (see the server log).`
+        : `Bulk email successfully queued for ${queued.length} applicants.`,
+      count: queued.length,
+      failed,
+      batchId,
     });
   } catch (err) {
     console.error("[POST /applications/bulk-email] error:", err);
     return res.status(500).json({ error: "Failed to dispatch bulk email requests" });
+  }
+});
+
+// ─────────────────────────────────────────────
+// GET /applications/:id/messages — what was sent to this applicant (admin only, via the gateway)
+// ─────────────────────────────────────────────
+router.get("/:id/messages", async (req: Request, res: Response) => {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(req.params.id)) {
+    return res.status(404).json({ error: "Application not found" });
+  }
+  try {
+    return res.json(await listApplicantMessages(req.params.id));
+  } catch (err: any) {
+    console.error("[GET /applications/:id/messages] error:", err?.message || err);
+    return res.status(500).json({ error: "The message history could not be loaded." });
   }
 });
 
@@ -1000,6 +1194,16 @@ const handleSendEmailRequest = async (req: Request, res: Response) => {
       body: parsed.data.body,
     });
 
+    try {
+      await logQueuedEmails([{ applicationId: application.id, email: application.email }], {
+        template: "direct_email",
+        subject: parsed.data.subject,
+        actor: actorFrom(req),
+      });
+    } catch (logErr) {
+      console.error(`[POST /applications/:id/email] Email queued but the message log failed for ${application.id}:`, logErr);
+    }
+
     return res.json({ message: "Custom email request dispatched successfully" });
   } catch (err) {
     console.error("[POST /applications/:id/email] error:", err);
@@ -1035,17 +1239,29 @@ router.patch("/:id/rescue", async (req: Request, res: Response) => {
       });
     }
 
-    const [updated] = await db
-      .update(applications)
-      .set({
-        status: "shortlisted" as any,
-        rejectionReason: null,
-        rejectedAt: null,
-        reviewNotes: req.body.reviewNotes ?? current.reviewNotes,
-        updatedAt: new Date(),
-      })
-      .where(eq(applications.id, req.params.id))
-      .returning();
+    let statusLogId: string | undefined;
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(applications)
+        .set({
+          status: "shortlisted" as any,
+          rejectionReason: null,
+          rejectedAt: null,
+          reviewNotes: req.body.reviewNotes ?? current.reviewNotes,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(applications.id, req.params.id), eq(applications.status, current.status)))
+        .returning();
+      if (row) {
+        [statusLogId] = await logStatusChanges(tx, [
+          { applicationId: row.id, fromStatus: current.status, toStatus: "shortlisted", action: "status_change", source: "rescue", ...actorFrom(req) },
+        ]);
+      }
+      return row;
+    });
+    if (!updated) {
+      return res.status(409).json({ error: "This application was just updated by someone else. Please reload it and try again.", code: "stale" });
+    }
 
     try {
       await publishEvent("application.shortlisted", {
@@ -1058,6 +1274,9 @@ router.patch("/:id/rescue", async (req: Request, res: Response) => {
     } catch (pubErr) {
       console.error("[applications-service][rescue] Non-fatal publish error:", pubErr);
     }
+
+    // SMS after the change is saved; never blocks or fails the response.
+    sendStatusSms(updated, "shortlisted", statusLogId, actorFrom(req));
 
     return res.json(parseArrayFields(updated));
   } catch (err: any) {
@@ -1111,6 +1330,14 @@ router.patch("/:id", async (req: Request, res: Response) => {
     if (!current)
       return res.status(404).json({ error: "Application not found" });
 
+    const expectedUpdatedAt = parsed.data.expectedUpdatedAt;
+    if (expectedUpdatedAt && new Date(expectedUpdatedAt).getTime() !== new Date(current.updatedAt).getTime()) {
+      return res.status(409).json({
+        error: "This application was changed by someone else since you opened it. Please reload it and try again.",
+        code: "stale",
+      });
+    }
+
     if (parsed.data.status) {
       const allowed = allowedTransitions[current.status] ?? [];
       if (!allowed.includes(parsed.data.status)) {
@@ -1147,6 +1374,23 @@ router.patch("/:id", async (req: Request, res: Response) => {
           updatePayload[key] = value;
         }
       }
+    }
+
+    // State is stored only as a known key, never as free text.
+    if (parsed.data.state !== undefined) {
+      const raw = parsed.data.state;
+      if (raw === null || raw.trim() === "") {
+        updatePayload.state = null;
+      } else {
+        const key = normalizeState(raw);
+        if (!key) {
+          return res.status(400).json({ error: `Unknown state "${raw.slice(0, 100)}". Use a Nigerian state name, e.g. "Oyo" or "Abuja (FCT)".` });
+        }
+        updatePayload.state = key;
+      }
+    }
+    if (parsed.data.lga !== undefined) {
+      updatePayload.lga = parsed.data.lga === null ? null : cleanLga(parsed.data.lga);
     }
 
     // Approval enrols the person in a cohort and sends the setup email. Check
@@ -1193,19 +1437,32 @@ router.patch("/:id", async (req: Request, res: Response) => {
     // Only apply the change if the status is still what we read above. If two
     // admins act at once, the second gets a 409 instead of a duplicate approval
     // (which would create a second user account with a different id).
-    const [updated] = await db
-      .update(applications)
-      .set(updatePayload as any)
-      .where(
-        parsed.data.status
-          ? and(eq(applications.id, req.params.id), eq(applications.status, current.status))
-          : eq(applications.id, req.params.id)
-      )
-      .returning();
+    // With expectedUpdatedAt (sent by the admin pages), also only if nobody
+    // saved anything since the page loaded the application.
+    const conditions = [eq(applications.id, req.params.id)];
+    if (parsed.data.status) conditions.push(eq(applications.status, current.status));
+    if (expectedUpdatedAt) conditions.push(sameUpdatedAt(expectedUpdatedAt));
+    const statusChanged = !!parsed.data.status && parsed.data.status !== current.status;
 
-    if (!updated && parsed.data.status) {
+    let statusLogId: string | undefined;
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(applications)
+        .set(updatePayload as any)
+        .where(and(...conditions))
+        .returning();
+      if (row && statusChanged) {
+        [statusLogId] = await logStatusChanges(tx, [
+          { applicationId: row.id, fromStatus: current.status, toStatus: row.status, action: "status_change", source: "admin", ...actorFrom(req) },
+        ]);
+      }
+      return row;
+    });
+
+    if (!updated && (parsed.data.status || expectedUpdatedAt)) {
       return res.status(409).json({
         error: "This application was just updated by someone else. Please reload it and try again.",
+        code: "stale",
       });
     }
 
@@ -1287,6 +1544,12 @@ router.patch("/:id", async (req: Request, res: Response) => {
       });
     }
 
+    // SMS after the change is saved and its events have gone out (an approval
+    // that was reverted above never gets here); never blocks or fails the response.
+    if (statusChanged) {
+      sendStatusSms(updated, updated.status, statusLogId, actorFrom(req));
+    }
+
     return res.json(parseArrayFields(updated));
   } catch (err: any) {
     console.error("[applications-service][PATCH] Error updating application:", err);
@@ -1319,14 +1582,20 @@ router.delete("/:id", async (req: Request, res: Response) => {
       });
     }
 
-    await db
-      .update(applications)
-      .set({
-        isDeleted: true,
-        deletedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(applications.id, req.params.id));
+    // Soft delete, recorded in the status log in the same transaction.
+    await db.transaction(async (tx) => {
+      await tx
+        .update(applications)
+        .set({
+          isDeleted: true,
+          deletedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(applications.id, req.params.id));
+      await logStatusChanges(tx, [
+        { applicationId: current.id, fromStatus: current.status, toStatus: current.status, action: "deleted", source: "admin", ...actorFrom(req) },
+      ]);
+    });
 
     await publishEvent("application.deleted", {
       applicationId: current.id,
@@ -1425,6 +1694,10 @@ router.post("/webhooks/messaging", async (req: Request, res: Response) => {
     // Check delivery receipt callback
     const receipt = messaging.parseDeliveryWebhook(req.body);
     if (receipt) {
+      // Applicant messages are matched by message id; anything else is a referee message as before.
+      if (await applyDeliveryReceipt(receipt)) {
+        return res.json({ status: "receipt_processed" });
+      }
       await refereeVerificationService.handleDeliveryReceipt(receipt);
       return res.json({ status: "receipt_processed" });
     }
@@ -1432,7 +1705,16 @@ router.post("/webhooks/messaging", async (req: Request, res: Response) => {
     // Check inbound referee message
     const inbound = messaging.parseInboundWebhook(req.body);
     if (inbound) {
+      // STOP also opts the sender out of applicant SMS. The referee handling
+      // below runs unchanged (a referee's STOP is recorded there).
+      let applicantOptOuts = 0;
+      if (isStopReply(inbound.text)) {
+        applicantOptOuts = await optOutApplicantsByPhone(inbound.from);
+      }
       const outcome = await refereeVerificationService.handleInboundMessage(inbound);
+      if (applicantOptOuts > 0 && !outcome.handled) {
+        return res.json({ status: "inbound_processed", outcome: { handled: true, action: "APPLICANT_OPT_OUT_RECORDED" } });
+      }
       return res.json({ status: "inbound_processed", outcome });
     }
 

@@ -7,7 +7,7 @@ import rateLimit from "express-rate-limit";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import swaggerUi from "swagger-ui-express";
 import { swaggerSpec } from "./swagger";
-import { authenticate, optionalAuthenticate, requireRole, requireSelfOrRole } from "./middleware/auth";
+import { authenticate, enforceMfa, optionalAuthenticate, requireRole, requireSelfOrRole } from "./middleware/auth";
 import { requestMetrics, monitoringRouter } from "./monitoring";
 import { resolveClientIp, isInternalAddress } from "./clientIp";
 
@@ -289,10 +289,24 @@ const bulkActionLimiter = rateLimit({
   message: { error: "Rate limit exceeded for administrative batch operations. Please try again later." },
 });
 
+// Applicant verification reads and recorded calls, per signed-in user (runs after authenticate).
+// Enough for a day of calls; slows down anyone copying a state's list in bulk.
+const verificationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `verify:${(req as Request).user?.userId || resolveClientIp(req)}`,
+  message: { error: "Too many requests. Please wait a few minutes and try again." },
+});
+
 // Backward-compatibility aliases
 const limiter = generalLimiter;
 
 app.use(generalLimiter);
+// Before every route: staff roles need a 2FA session (middleware/auth.ts).
+app.use(enforceMfa);
 
 function keepPath(req: Request, _res: Response, next: NextFunction) {
   req.url = req.originalUrl;
@@ -398,6 +412,23 @@ app.post(
 app.get(
   "/api/auth/verify",
   sessionLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
+);
+// Two-step verification during sign-in (no session yet: the mfaToken from
+// /api/auth/login or /api/auth/set-password is checked by auth-service).
+app.post(
+  ["/api/auth/mfa/setup/start", "/api/auth/mfa/setup/confirm", "/api/auth/mfa/verify"],
+  loginLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
+);
+// Reset a user's 2FA (lost phone). Admin only; never their own (checked by auth-service).
+app.post(
+  "/api/auth/admin/mfa/reset",
+  credentialLimiter,
+  authenticate,
+  requireRole("admin"),
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
@@ -577,11 +608,76 @@ app.put(
   }),
 );
 
+// Messages sent to an applicant: SMS and email log (admin only)
+app.get(
+  "/api/applications/:id/messages",
+  authenticate,
+  requireRole("admin", "sub_admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+
 // Get application referee verification details (admin only)
 app.get(
   "/api/applications/:id/referee-verification",
   authenticate,
   requireRole("admin", "sub_admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Applicant Verification Team: shortlisted applicants in the verifier's own state
+// (admins: any). Scope, columns and access logging are enforced by the service.
+app.get(
+  [
+    "/api/verification/rubric",
+    "/api/verification/applications",
+    "/api/verification/applications/:id",
+    "/api/verification/applications/:id/attempts",
+  ],
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
+  verificationLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Record a verification call (insert-only; the service validates it against the rubric).
+app.post(
+  "/api/verification/applications/:id/attempts",
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
+  verificationLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Referral counts per code (admin only). Codes and counts, no personal data.
+app.get(
+  "/api/applications/referrals/summary",
+  authenticate,
+  requireRole("admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Applicant CSV export (admin only). Must come before GET /api/applications/:id
+// so "export" is not read as an application id. Every export is logged by the service.
+app.get(
+  "/api/applications/export",
+  authenticate,
+  requireRole("admin"),
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,

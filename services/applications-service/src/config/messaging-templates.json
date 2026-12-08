@@ -1,0 +1,30 @@
+{
+  "_comment": "DRAFT WORDING (needs Oriyon sign-off). While confirmed is false no applicant SMS is sent: each would-be message is logged as skipped (not_confirmed). The missed-call SMS also stays off while officialNumber or callHours still say PLACEHOLDER. Variables: {firstName}, {officialNumber}, {callHours}. Keep each text short: one SMS is 160 characters including the opt-out line; longer texts are sent as 2+ SMS and cost more. Any change here must also change version.",
+  "version": "2026-12-07-draft",
+  "confirmed": false,
+  "optOutLine": "Reply STOP to opt out.",
+  "statusSms": {
+    "shortlisted": {
+      "enabled": true,
+      "text": "Hello {firstName}, your EEWYLA application has been shortlisted. Please check your email for next steps. - Oriyon"
+    },
+    "approved": {
+      "enabled": true,
+      "text": "Hello {firstName}, your EEWYLA application has been approved. Check your email to set up your account. - Oriyon"
+    },
+    "rejection_review": {
+      "enabled": false,
+      "text": "Hello {firstName}, your EEWYLA application is under further review. Please check your email. - Oriyon"
+    },
+    "rejected": {
+      "enabled": true,
+      "text": "Hello {firstName}, thank you for applying to EEWYLA. Your application was not successful this time. Please check your email. - Oriyon"
+    }
+  },
+  "missedCall": {
+    "enabled": true,
+    "officialNumber": "PLACEHOLDER",
+    "callHours": "PLACEHOLDER",
+    "text": "Hello {firstName}, Oriyon tried to call you about your EEWYLA application. We will call again from {officialNumber} ({callHours})."
+  }
+}

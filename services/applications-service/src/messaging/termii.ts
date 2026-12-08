@@ -8,12 +8,20 @@ export class TermiiMessagingProvider implements MessagingProvider {
   private baseUrl: string;
   private senderId: string;
   private webhookSecret?: string;
+  private smsChannel: "generic" | "dnd";
 
   constructor() {
     this.apiKey = process.env.TERMII_API_KEY || "";
     this.baseUrl = process.env.TERMII_BASE_URL || "https://api.ng.termii.com/api";
     this.senderId = process.env.TERMII_SENDER_ID || "Oriyon";
     this.webhookSecret = process.env.TERMII_WEBHOOK_SECRET;
+    // "generic" (default, unchanged) doesn't reach numbers on the DND list.
+    // "dnd" does, but needs a sender ID Termii has approved for transactional use.
+    const smsChannel = (process.env.TERMII_SMS_CHANNEL || "generic").toLowerCase();
+    if (smsChannel !== "generic" && smsChannel !== "dnd") {
+      console.warn(`[TermiiProvider] TERMII_SMS_CHANNEL="${smsChannel}" is not "generic" or "dnd"; using "generic".`);
+    }
+    this.smsChannel = smsChannel === "dnd" ? "dnd" : "generic";
   }
 
   async send(payload: MessagePayload): Promise<MessageSendResult> {
@@ -44,7 +52,7 @@ export class TermiiMessagingProvider implements MessagingProvider {
         from: isWhatsApp ? (process.env.TERMII_WHATSAPP_NUMBER || this.senderId) : this.senderId,
         sms: payload.message,
         type: "plain",
-        channel: isWhatsApp ? "whatsapp" : "generic",
+        channel: isWhatsApp ? "whatsapp" : this.smsChannel,
       };
 
       const res = await fetch(endpoint, {

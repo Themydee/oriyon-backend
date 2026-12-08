@@ -5,7 +5,8 @@ export type DeliveryStatus = "pending" | "sent" | "delivered" | "failed";
 export interface MessagePayload {
   to: string;
   message: string;
-  templateId: "MSG-01" | "MSG-02" | "MSG-03" | "MSG-04" | "MSG-05" | "MSG-06" | "MSG-07" | "CLARIFY";
+  // MSG-*/CLARIFY: referee messages. APP-*: messages to applicants (applicantMessages.ts).
+  templateId: "MSG-01" | "MSG-02" | "MSG-03" | "MSG-04" | "MSG-05" | "MSG-06" | "MSG-07" | "CLARIFY" | "APP-STATUS" | "APP-MISSED-CALL";
   channel: MessageChannel;
   variables?: Record<string, string>;
   applicationId?: string;
