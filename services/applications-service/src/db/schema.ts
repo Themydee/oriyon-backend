@@ -788,3 +788,21 @@ export const applicantMessages = pgTable(
     providerIdIdx: index("idx_applicant_messages_provider_id").on(table.providerMessageId),
   })
 );
+
+// Referral link opens: one row each time someone opens /apply?ref=CODE (the
+// website sends it once per browser session). No IP address is stored:
+// visitor_hash is a one-way hash of a random browser id, the code and the
+// day, so a visitor is counted once per code per day and can't be traced.
+// Migration 0025; see routes/referrals.ts.
+export const referralClicks = pgTable(
+  "referral_clicks",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    code: varchar("code", { length: 64 }).notNull(),
+    visitorHash: varchar("visitor_hash", { length: 64 }).notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    codeCreatedIdx: index("idx_referral_clicks_code_created").on(table.code, table.createdAt),
+  })
+);

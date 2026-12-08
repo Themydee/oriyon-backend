@@ -27,6 +27,7 @@ import fundingDeskRouter from "./routes/fundingDesk";
 import idDocumentsRouter from "./routes/idDocuments";
 import applicationExportRouter from "./routes/applicationExport";
 import verificationRouter from "./routes/verification";
+import referralsRouter from "./routes/referrals";
 import { deleteUnattachedIdDocuments } from "./services/idDocuments";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
@@ -59,6 +60,10 @@ app.use("/api/applications", idDocumentsRouter);
 // Export goes before the main router so "/export" is not read as an application id.
 app.use("/applications", applicationExportRouter);
 app.use("/api/applications", applicationExportRouter);
+// Referral link opens and a verifier's own numbers (before the main router,
+// whose /:id routes would otherwise see "referrals" as an id).
+app.use("/applications", referralsRouter);
+app.use("/api/applications", referralsRouter);
 app.use("/applications", applicationsRouter);
 app.use("/api/applications", applicationsRouter); 
 app.use("/api/cooperative", cooperativeRouter);
@@ -202,6 +207,15 @@ export async function ensureDbColumnsExist() {
       CREATE INDEX IF NOT EXISTS idx_applicant_messages_app_created ON applicant_messages (application_id, created_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_applicant_messages_dedupe ON applicant_messages (dedupe_key) WHERE dedupe_key IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_applicant_messages_provider_id ON applicant_messages (provider_message_id);
+
+      -- Referral link opens (routes/referrals.ts). See migration 0025.
+      CREATE TABLE IF NOT EXISTS referral_clicks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        code VARCHAR(64) NOT NULL,
+        visitor_hash VARCHAR(64) NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_referral_clicks_code_created ON referral_clicks (code, created_at);
 
       -- EEWYLA Referee Verification System
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS referee_declaration_confirmed BOOLEAN DEFAULT false;
