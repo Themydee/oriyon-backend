@@ -20,6 +20,7 @@ import {
 } from "../services/applicationEmailVerification";
 import { normalizeState, cleanLga } from "../utils/state";
 import { normalizeReferralCode } from "../utils/referral";
+import { referralStats, publicCommission } from "../utils/referralStats";
 import { evaluateShortlist, parseJsonArray } from "../utils/shortlistRules";
 import { buildApplicationFilters, withStatus, ogbomosoSql } from "../utils/applicationFilters";
 import { actorFrom, logStatusChanges, logStatusChangesSafely } from "../utils/statusLog";
@@ -860,8 +861,10 @@ router.get("/admin/analytics", async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────
 // ADMIN — Referral counts
 // GET /applications/referrals/summary?from=YYYY-MM-DD&to=YYYY-MM-DD
-// One row per referral code: total applications and counts per status.
-// Dates filter on submitted_at; "to" is inclusive. Codes only, no personal data.
+// One row per referral code: link opens, unique visitors, applications per
+// status, qualifying applicants and commission (utils/referralStats.ts).
+// Applications filter on submitted_at, opens on when the link was opened;
+// "to" is inclusive. Codes and counts only, no personal data.
 // ─────────────────────────────────────────────
 router.get("/referrals/summary", async (req: Request, res: Response) => {
   const role = String(req.headers["x-user-role"] || "").toLowerCase();
@@ -877,28 +880,9 @@ router.get("/referrals/summary", async (req: Request, res: Response) => {
   }
 
   try {
-    const conditions = [eq(applications.isDeleted, false), sql`${applications.referralCode} IS NOT NULL`];
-    if (from) conditions.push(sql`${applications.submittedAt} >= ${from}::date`);
-    if (to) conditions.push(sql`${applications.submittedAt} < (${to}::date + INTERVAL '1 day')`);
-
-    const rows = await db
-      .select({ code: applications.referralCode, status: applications.status, count: count() })
-      .from(applications)
-      .where(and(...conditions))
-      .groupBy(applications.referralCode, applications.status);
-
-    const byCode = new Map<string, { code: string; total: number; byStatus: Record<string, number> }>();
-    for (const r of rows) {
-      if (!r.code) continue;
-      const entry = byCode.get(r.code) ?? { code: r.code, total: 0, byStatus: {} };
-      const n = Number(r.count || 0);
-      entry.byStatus[r.status] = n;
-      entry.total += n;
-      byCode.set(r.code, entry);
-    }
-    const codes = [...byCode.values()].sort((a, b) => b.total - a.total || a.code.localeCompare(b.code));
-
-    return res.json({ from, to, codes });
+    const codes = await referralStats({ from, to, codes: null });
+    res.set("Cache-Control", "no-store");
+    return res.json({ from, to, codes, commission: publicCommission() });
   } catch (err) {
     console.error("[GET /applications/referrals/summary] error:", err);
     return res.status(500).json({ error: "Failed to load referral counts" });

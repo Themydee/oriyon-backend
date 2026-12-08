@@ -1,0 +1,8 @@
+{
+  "version": "2026-12-08",
+  "confirmed": false,
+  "_note": "Commission shown on the Staff & Referrals page: ratePerApplicant for each applicant who came through a verifier's link and whose application now has one of qualifyingStatuses. Calculated for display only; nothing here records money owed or paid. Set confirmed to true once Oriyon confirms the rate.",
+  "currency": "NGN",
+  "ratePerApplicant": 300,
+  "qualifyingStatuses": ["approved"]
+}

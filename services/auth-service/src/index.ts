@@ -8,6 +8,7 @@ import postgres from "postgres";
 import { connectRabbitMQ, subscribeToEvent } from "./rabbitmq";
 import authRouter from "./routes/auth";
 import mfaRouter from "./routes/mfa";
+import staffActivityRouter from "./routes/staffActivity";
 import { handleUserCreated } from "./listeners/userCreated.listener";
 import { handleUserDeactivated } from "./listeners/userDeactivated.listener";
 import { handleUserUpdated } from "./listeners/userUpdated.listener";
@@ -88,6 +89,9 @@ app.use("/auth", authRouter);
 app.use("/api/auth", authRouter);
 app.use("/auth", mfaRouter);
 app.use("/api/auth", mfaRouter);
+// Staff sign-in activity (admin only, read-only)
+app.use("/auth", staffActivityRouter);
+app.use("/api/auth", staffActivityRouter);
 
 // ─────────────────────────────────────────────
 // START

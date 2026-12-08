@@ -189,6 +189,17 @@ const publicFormLimiter = rateLimit({
   message: { error: "Too many requests. Please wait a few minutes and try again." },
 });
 
+// Referral link opens (POST /api/applications/referrals/click). Generous,
+// because website visitors can reach the gateway from one proxy address; it
+// only stops a runaway script. Each browser sends one per session.
+const referralClickLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: Math.max(10, Number(process.env.REFERRAL_CLICK_RATE_LIMIT_MAX) || 300),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many requests." },
+});
+
 // Contact form — 3 messages per 10 minutes per visitor (CONTACT_RATE_LIMIT_MAX
 // overrides the 3). Keyed on the real visitor IP from clientIp.ts, because
 // website requests reach the gateway through the Next.js rewrite (and Nginx /
@@ -454,6 +465,14 @@ app.get(
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
 );
+// Staff sign-in activity (admin only, read-only).
+app.get(
+  ["/api/auth/admin/staff-logins", "/api/auth/admin/staff-logins/:userId"],
+  authenticate,
+  requireRole("admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
+);
 
 // AUTH — protected
 app.patch(
@@ -507,6 +526,17 @@ app.get(
 app.post(
   "/api/applications",
   submissionLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Public: the apply page reports a referral link being opened. Stores the
+// code and a one-way visitor hash only.
+app.post(
+  "/api/applications/referrals/click",
+  referralClickLimiter,
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
@@ -666,6 +696,17 @@ app.get(
   "/api/applications/referrals/summary",
   authenticate,
   requireRole("admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// A verifier's own referral numbers (their code is looked up by identity).
+app.get(
+  "/api/applications/referrals/mine",
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS,
     target: APPLICATIONS_SERVICE_URL,
