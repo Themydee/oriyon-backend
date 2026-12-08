@@ -113,6 +113,69 @@
       "when": 1790983152913,
       "tag": "0015_crazy_corsair",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1796083200000,
+      "tag": "0016_application_state_lga",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796083260000,
+      "tag": "0017_application_export_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796083320000,
+      "tag": "0018_application_referral_code",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796083380000,
+      "tag": "0019_application_consent",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796083440000,
+      "tag": "0020_shortlist_reasons",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796083500000,
+      "tag": "0021_verification_access_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796083560000,
+      "tag": "0022_application_verifications",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796083620000,
+      "tag": "0023_application_status_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796083680000,
+      "tag": "0024_applicant_messages",
+      "breakpoints": true
     }
   ]
 }

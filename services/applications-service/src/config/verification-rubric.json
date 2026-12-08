@@ -1,0 +1,32 @@
+{
+  "version": "draft-2026-12-07",
+  "confirmed": false,
+  "_comment": "PLACEHOLDERS (P1-P8) until Oriyon confirms. While confirmed is false the server stores no suggested outcome and the form hides it. Any change here must also change version.",
+  "scale": { "min": 1, "max": 5 },
+  "criteria": [
+    { "id": "criterion_1", "label": "Criterion 1 (to be named by Oriyon)", "guidance": "Placeholder: what a good and a poor score looks like.", "weight": 1 },
+    { "id": "criterion_2", "label": "Criterion 2 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
+    { "id": "criterion_3", "label": "Criterion 3 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
+    { "id": "criterion_4", "label": "Criterion 4 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
+    { "id": "criterion_5", "label": "Criterion 5 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
+    { "id": "criterion_6", "label": "Criterion 6 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 }
+  ],
+  "thresholds": { "recommend": 22, "waitlist": 15 },
+  "redFlags": [
+    { "id": "id_mismatch", "label": "ID doesn't match the person (placeholder)", "forces": "escalate" },
+    { "id": "proxy_answer", "label": "Someone else answered for the applicant (placeholder)", "forces": "escalate" },
+    { "id": "not_in_state", "label": "Not living in the stated state (placeholder)", "forces": "escalate" }
+  ],
+  "outcomes": [
+    { "id": "recommend", "label": "Recommend" },
+    { "id": "waitlist", "label": "Waitlist" },
+    { "id": "decline", "label": "Decline" },
+    { "id": "escalate", "label": "Escalate" }
+  ],
+  "channels": [
+    { "id": "phone", "label": "Phone call" },
+    { "id": "whatsapp", "label": "WhatsApp call" },
+    { "id": "google_meet", "label": "Google Meet" }
+  ],
+  "unreachableAfterFailedAttempts": 3
+}

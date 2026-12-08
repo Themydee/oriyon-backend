@@ -54,6 +54,12 @@ export function resolveScope(account: AccountAccessFields): Scope {
   if (account.role === "admin" || account.role === "sub_admin") {
     return { level: "all", state: null, zone: null, lga: null };
   }
+  // Applicant verifiers cover exactly one state; none assigned means no access.
+  if (account.role === "applicant_verifier") {
+    return state
+      ? { level: "state", state, zone: null, lga: null }
+      : { level: "none", state: null, zone: null, lga: null };
+  }
   if (isNetworkLead(account)) {
     if (lga) return { level: "lga", state, zone, lga };
     if (state) return { level: "state", state, zone, lga: null };
@@ -69,6 +75,7 @@ export function resolveScope(account: AccountAccessFields): Scope {
 // ─────────────────────────────────────────────
 const SECTION_ROLES: Record<string, readonly string[]> = {
   applications:          ["admin", "sub_admin"],
+  verification:          ["admin", "applicant_verifier"],
   funding_desk:          ["admin", "sub_admin", "funding_researcher", "verifier"],
   cooperative_admin:     ["admin"],
   workshops:             ["admin", "sub_admin"],

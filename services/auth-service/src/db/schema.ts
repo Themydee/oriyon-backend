@@ -7,6 +7,8 @@ import {
   timestamp,
   boolean,
   index,
+  bigint,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 // ─────────────────────────────────────────────
@@ -29,6 +31,11 @@ export const authUsers = pgTable("auth_users", {
   // Set when the person's application is revoked (user.deactivated). A revoked
   // account cannot get setup links or redeem one until it is approved again.
   revokedAt: timestamp("revoked_at"),
+  // 2FA (utils/mfa.ts). Secret encrypted with MFA_ENCRYPTION_KEY; null = not set up.
+  mfaSecretEnc: text("mfa_secret_enc"),
+  mfaEnabledAt: timestamp("mfa_enabled_at"),
+  // Last accepted code's time step, so a code can't be used twice.
+  mfaLastStep: bigint("mfa_last_step", { mode: "number" }),
   lastLoginAt: timestamp("last_login_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
@@ -46,6 +53,9 @@ export const refreshTokens = pgTable("refresh_tokens", {
     .references(() => authUsers.id, { onDelete: "cascade" }),
   token: text("token").notNull().unique(),
   expiresAt: timestamp("expires_at").notNull(),
+  // True when the sign-in that created this session passed 2FA. Refreshed
+  // access tokens carry it on; the gateway refuses 2FA roles without it.
+  mfa: boolean("mfa").notNull().default(false),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -106,3 +116,53 @@ export const loginAttemptCounters = pgTable("login_attempt_counters", {
   attempts: integer("attempts").notNull(),
   windowStart: timestamp("window_start").notNull(),
 });
+
+// ─────────────────────────────────────────────
+// mfa_challenges
+// The step between a correct password and a full session. The token is
+// random, stored hashed (utils/tokens.ts), single-use, short-lived, and allows
+// a few code attempts. It is not a JWT, so the gateway never accepts it as a
+// session. purpose: "verify" (enter a code) or "setup" (first-time 2FA setup;
+// pending_secret_enc holds the secret being set up).
+// ─────────────────────────────────────────────
+export const mfaChallenges = pgTable(
+  "mfa_challenges",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => authUsers.id, { onDelete: "cascade" }),
+    token: text("token").notNull().unique(),
+    purpose: varchar("purpose", { length: 10 }).notNull(),
+    event: varchar("event", { length: 20 }).notNull(), // login | set_password
+    pendingSecretEnc: text("pending_secret_enc"),
+    attempts: integer("attempts").notNull().default(0),
+    expiresAt: timestamp("expires_at").notNull(),
+    usedAt: timestamp("used_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    userIdx: index("mfa_challenges_user_idx").on(table.userId),
+    expiresAtIdx: index("mfa_challenges_expires_at_idx").on(table.expiresAt),
+  }),
+);
+
+// ─────────────────────────────────────────────
+// mfa_recovery_codes
+// One-time backup codes, stored hashed. Replaced when 2FA is set up again.
+// ─────────────────────────────────────────────
+export const mfaRecoveryCodes = pgTable(
+  "mfa_recovery_codes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => authUsers.id, { onDelete: "cascade" }),
+    codeHash: text("code_hash").notNull(),
+    usedAt: timestamp("used_at"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    userCodeIdx: uniqueIndex("mfa_recovery_codes_user_code_idx").on(table.userId, table.codeHash),
+  }),
+);

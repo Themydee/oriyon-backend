@@ -85,6 +85,11 @@ const STAFF_ROLES = ["admin", "sub_admin", "trainer", "lead_trainer", "corper", 
 const SITE_ASSIGNER_ROLES = ["trainer", "lead_trainer", "corper"];
 // Roles only a full admin may grant, and accounts only a full admin may edit
 const PRIVILEGED_ROLES = ["admin", "sub_admin"];
+// Roles only a full admin may grant, edit or deactivate. Applicant verifiers
+// see applicants' personal data, so a sub_admin can't create or change them.
+const ADMIN_MANAGED_ROLES = [...PRIVILEGED_ROLES, "applicant_verifier"];
+const VERIFIER_ROLE = "applicant_verifier";
+const hasText = (v: unknown) => typeof v === "string" && v.trim() !== "";
 // Fields a user may change on their own profile
 const SELF_EDITABLE_FIELDS = new Set([
   "firstName",
@@ -296,9 +301,26 @@ userRouter.get("/", async (req: Request, res: Response) => {
     const search = (req.query.search as string) || "";
     const roleFilter = req.query.role as string | undefined;
     const siteFilter = parseSiteFilter(req.query.site);
+    // ?emails=a@x.com,b@y.com : only these users (at most 50), e.g. the
+    // applicants on one page of the admin applications list.
+    const emailFilter =
+      typeof req.query.emails === "string"
+        ? Array.from(
+            new Set(
+              req.query.emails
+                .split(",")
+                .map((e) => e.trim().toLowerCase())
+                .filter((e) => e && e.length <= 255)
+            )
+          ).slice(0, 50)
+        : null;
 
     // Build where conditions
     const conditions = [];
+    if (emailFilter) {
+      if (emailFilter.length === 0) return res.status(400).json({ error: "emails must list at least one email address." });
+      conditions.push(inArray(sql`LOWER(TRIM(${users.email}))`, emailFilter));
+    }
     if (search) {
       const rawSearch = search.trim().toLowerCase();
       const terms = rawSearch.split(/\s+/).filter(Boolean);
@@ -735,8 +757,12 @@ userRouter.post("/", async (req: Request, res: Response) => {
   const parsed = createUserSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  if (PRIVILEGED_ROLES.includes((parsed.data.role || "").toLowerCase()) && !caller.isFullAdmin) {
-    return res.status(403).json({ error: "Only an admin can create admin or sub-admin accounts" });
+  if (ADMIN_MANAGED_ROLES.includes((parsed.data.role || "").toLowerCase()) && !caller.isFullAdmin) {
+    return res.status(403).json({ error: "Only an admin can create admin, sub-admin or applicant-verifier accounts" });
+  }
+  // A verifier's access is limited to one state: an account without one is refused.
+  if ((parsed.data.role || "").toLowerCase() === VERIFIER_ROLE && !hasText(parsed.data.assignedState)) {
+    return res.status(400).json({ error: "An applicant verifier must be assigned a state." });
   }
 
   try {
@@ -1062,9 +1088,9 @@ userRouter.post("/bulk-status", async (req: Request, res: Response) => {
       .from(users)
       .where(inArray(users.id, userIds));
 
-    const isPrivileged = (role: string | null) => PRIVILEGED_ROLES.includes(String(role ?? "").toLowerCase());
+    const isPrivileged = (role: string | null) => ADMIN_MANAGED_ROLES.includes(String(role ?? "").toLowerCase());
     if (!caller.isFullAdmin && targets.some((t) => isPrivileged(t.role))) {
-      return res.status(403).json({ error: "Only an admin can change the status of admin or sub-admin accounts" });
+      return res.status(403).json({ error: "Only an admin can activate or deactivate admin, sub-admin or applicant-verifier accounts" });
     }
 
     if (!isActive) {
@@ -1182,10 +1208,10 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
     }
 
     const grantsPrivilegedRole = [parsed.data.role, parsed.data.approvedRole].some(
-      (r) => typeof r === "string" && PRIVILEGED_ROLES.includes(r.toLowerCase())
+      (r) => typeof r === "string" && ADMIN_MANAGED_ROLES.includes(r.toLowerCase())
     );
     if (grantsPrivilegedRole && !caller.isFullAdmin) {
-      return res.status(403).json({ error: "Only an admin can grant admin or sub-admin roles" });
+      return res.status(403).json({ error: "Only an admin can grant admin, sub-admin or applicant-verifier roles" });
     }
 
     // Resolve actual user-service row ID (handles auth-service vs user-service UUID drift for self requests)
@@ -1255,8 +1281,22 @@ userRouter.patch("/:id", async (req: Request, res: Response) => {
         .from(users)
         .where(eq(users.id, resolvedTargetId))
         .limit(1);
-      if (target && PRIVILEGED_ROLES.includes(String(target.role).toLowerCase())) {
-        return res.status(403).json({ error: "Only an admin can edit admin or sub-admin accounts" });
+      if (target && ADMIN_MANAGED_ROLES.includes(String(target.role).toLowerCase())) {
+        return res.status(403).json({ error: "Only an admin can edit admin, sub-admin or applicant-verifier accounts" });
+      }
+    }
+
+    // A verifier must keep a state: refuse a change that would leave one without.
+    if (parsed.data.role !== undefined || parsed.data.assignedState !== undefined) {
+      const [current] = await db
+        .select({ role: users.role, assignedState: users.assignedState })
+        .from(users)
+        .where(eq(users.id, resolvedTargetId))
+        .limit(1);
+      const finalRole = String(parsed.data.role ?? current?.role ?? "").toLowerCase();
+      const finalState = parsed.data.assignedState !== undefined ? parsed.data.assignedState : current?.assignedState;
+      if (finalRole === VERIFIER_ROLE && !hasText(finalState)) {
+        return res.status(400).json({ error: "An applicant verifier must be assigned a state." });
       }
     }
 
@@ -1417,8 +1457,8 @@ userRouter.delete("/:id", async (req: Request, res: Response) => {
       .from(users)
       .where(eq(users.id, req.params.id))
       .limit(1);
-    if (!caller.isFullAdmin && target && PRIVILEGED_ROLES.includes(String(target.role).toLowerCase())) {
-      return res.status(403).json({ error: "Only an admin can deactivate admin or sub-admin accounts" });
+    if (!caller.isFullAdmin && target && ADMIN_MANAGED_ROLES.includes(String(target.role).toLowerCase())) {
+      return res.status(403).json({ error: "Only an admin can deactivate admin, sub-admin or applicant-verifier accounts" });
     }
     // Never deactivate the last active admin (yourself included).
     if (isActiveAdmin(target) && (await countActiveAdmins()) <= 1) {

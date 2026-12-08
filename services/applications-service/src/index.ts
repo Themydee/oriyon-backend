@@ -25,6 +25,8 @@ import eventsRouter from "./routes/events";
 import paymentsRouter, { reconcilePendingPayments } from "./routes/payments";
 import fundingDeskRouter from "./routes/fundingDesk";
 import idDocumentsRouter from "./routes/idDocuments";
+import applicationExportRouter from "./routes/applicationExport";
+import verificationRouter from "./routes/verification";
 import { deleteUnattachedIdDocuments } from "./services/idDocuments";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
@@ -54,9 +56,15 @@ app.use(requireInternalSecret("applications-service"));
 // ID document upload/view routes go first so "/id-document" is not read as an application id.
 app.use("/applications", idDocumentsRouter);
 app.use("/api/applications", idDocumentsRouter);
+// Export goes before the main router so "/export" is not read as an application id.
+app.use("/applications", applicationExportRouter);
+app.use("/api/applications", applicationExportRouter);
 app.use("/applications", applicationsRouter);
 app.use("/api/applications", applicationsRouter); 
 app.use("/api/cooperative", cooperativeRouter);
+// Applicant Verification Team (routes/verification.ts): scoped, logged, fixed columns.
+app.use("/verification", verificationRouter);
+app.use("/api/verification", verificationRouter);
 app.use("/complaints", complaintsRouter);
 app.use("/api/complaints", complaintsRouter);
 app.use("/api/workshops", workshopsRouter);
@@ -93,6 +101,107 @@ export async function ensureDbColumnsExist() {
       CREATE INDEX IF NOT EXISTS idx_applications_submitted_at ON applications(submitted_at DESC);
       CREATE INDEX IF NOT EXISTS idx_applications_email ON applications(email);
       CREATE INDEX IF NOT EXISTS idx_applications_cohort_id ON applications(cohort_id);
+
+      -- Applicant state/LGA (state = key from utils/state.ts). See migration 0016.
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS state VARCHAR(100);
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS lga VARCHAR(100);
+      CREATE INDEX IF NOT EXISTS idx_applications_state_status ON applications(state, status) WHERE is_deleted = false;
+
+      -- Referral code from /apply?ref=CODE (utils/referral.ts). See migration 0018.
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64);
+      CREATE INDEX IF NOT EXISTS idx_applications_referral_code ON applications(referral_code) WHERE referral_code IS NOT NULL;
+
+      -- Data-processing consent time (set by the server on submit). See migration 0019.
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS data_processing_consent_at TIMESTAMP;
+
+      -- Auto-shortlist score and reasons (utils/shortlistRules.ts). See migration 0020.
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS shortlist_score INTEGER;
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS shortlist_reasons JSONB;
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS shortlist_evaluated_at TIMESTAMP;
+
+      -- One row per verification list/view request (routes/verification.ts). See migration 0021.
+      CREATE TABLE IF NOT EXISTS verification_access_log (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id VARCHAR(100),
+        user_role VARCHAR(50),
+        action VARCHAR(20) NOT NULL,
+        application_id UUID,
+        filters JSONB,
+        created_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_verification_access_log_application ON verification_access_log (application_id);
+      CREATE INDEX IF NOT EXISTS idx_verification_access_log_user_created ON verification_access_log (user_id, created_at);
+
+      -- Verification calls, insert-only: a correction is a new row with corrects_id (routes/verification.ts). See migration 0022.
+      CREATE TABLE IF NOT EXISTS application_verifications (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID NOT NULL,
+        verifier_id VARCHAR(100),
+        verifier_email VARCHAR(255),
+        verifier_role VARCHAR(50),
+        attempted_at TIMESTAMP NOT NULL,
+        channel VARCHAR(50) NOT NULL,
+        attempt_result VARCHAR(20) NOT NULL,
+        scores JSONB,
+        total INTEGER,
+        red_flags JSONB,
+        suggested_outcome VARCHAR(20),
+        outcome VARCHAR(20),
+        outcome_reason TEXT,
+        notes TEXT,
+        rubric_version VARCHAR(50) NOT NULL,
+        corrects_id UUID,
+        source VARCHAR(20) NOT NULL DEFAULT 'portal',
+        created_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_application_verifications_app_created ON application_verifications (application_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_application_verifications_verifier_created ON application_verifications (verifier_id, created_at);
+      -- Unique: a call can be corrected only once (the latest record is corrected instead).
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_application_verifications_corrects ON application_verifications (corrects_id) WHERE corrects_id IS NOT NULL;
+
+      -- One row per application status change, insert-only (utils/statusLog.ts). See migration 0023.
+      CREATE TABLE IF NOT EXISTS application_status_log (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID NOT NULL,
+        from_status VARCHAR(30),
+        to_status VARCHAR(30),
+        action VARCHAR(20) NOT NULL,
+        source VARCHAR(30) NOT NULL,
+        actor_id VARCHAR(100),
+        actor_email VARCHAR(255),
+        actor_role VARCHAR(50),
+        note TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_application_status_log_app_created ON application_status_log (application_id, created_at);
+
+      -- Applicant SMS opt-out and the message log (messaging/applicantMessages.ts). See migration 0024.
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS sms_opted_out BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE applications ADD COLUMN IF NOT EXISTS sms_opted_out_at TIMESTAMP;
+      CREATE TABLE IF NOT EXISTS applicant_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID NOT NULL,
+        channel VARCHAR(20) NOT NULL,
+        template VARCHAR(50) NOT NULL,
+        dedupe_key VARCHAR(150),
+        batch_id UUID,
+        recipient_masked VARCHAR(255),
+        subject VARCHAR(255),
+        status VARCHAR(20) NOT NULL,
+        skip_reason VARCHAR(30),
+        provider VARCHAR(30),
+        provider_message_id VARCHAR(150),
+        error TEXT,
+        status_log_id UUID,
+        sent_by_id VARCHAR(100),
+        sent_by_email VARCHAR(255),
+        delivered_at TIMESTAMP,
+        created_at TIMESTAMP NOT NULL DEFAULT now(),
+        updated_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_applicant_messages_app_created ON applicant_messages (application_id, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_applicant_messages_dedupe ON applicant_messages (dedupe_key) WHERE dedupe_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_applicant_messages_provider_id ON applicant_messages (provider_message_id);
 
       -- EEWYLA Referee Verification System
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS referee_declaration_confirmed BOOLEAN DEFAULT false;
@@ -548,6 +657,22 @@ export async function ensureDbColumnsExist() {
         accessed_at TIMESTAMP NOT NULL DEFAULT now()
       );
       CREATE INDEX IF NOT EXISTS idx_id_document_access_log_application ON id_document_access_log (application_id);
+
+      -- One row per applicant CSV export (routes/applicationExport.ts). See migration 0017.
+      CREATE TABLE IF NOT EXISTS application_export_log (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        exported_by VARCHAR(100),
+        exported_by_email VARCHAR(255),
+        exported_by_role VARCHAR(50),
+        filters JSONB NOT NULL,
+        columns JSONB NOT NULL,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        outcome VARCHAR(20) NOT NULL DEFAULT 'started',
+        error TEXT,
+        started_at TIMESTAMP NOT NULL DEFAULT now(),
+        finished_at TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_application_export_log_started_at ON application_export_log (started_at);
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS id_document_id UUID;
 
     `);

@@ -57,6 +57,13 @@
       "when": 1791100000000,
       "tag": "0007_login_counters_revoked",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796083200000,
+      "tag": "0008_mfa",
+      "breakpoints": true
     }
   ]
 }

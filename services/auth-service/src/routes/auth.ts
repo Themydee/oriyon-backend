@@ -12,6 +12,8 @@ import { getClientFrontendUrl } from "../utils/urlHelper";
 import { internalHeaders } from "../middleware/internalAuth";
 import { hashToken, tokenLookupValues, generateOneTimeToken } from "../utils/tokens";
 import { resolveScope, resolvePermissions } from "../utils/access";
+import { MFA_CONFIGURED, mfaRequiredFor } from "../utils/mfa";
+import { createMfaChallenge } from "../utils/mfaChallenge";
 
 // After a refresh token is rotated, the old one keeps working this long so two
 // browser tabs refreshing at the same moment don't log each other out.
@@ -51,7 +53,9 @@ const changePasswordSchema = z.object({
 // HELPERS
 // ─────────────────────────────────────────────
 
-function generateAccessToken(user: { id: string; email: string; role: string; assignedState?: string | null; assignedLga?: string | null; assignedZone?: string | null; isCooperativeOnly?: boolean }) {
+// mfa: true only when this session passed 2FA. The gateway refuses tokens for
+// roles in MFA_REQUIRED_ROLES that don't carry it.
+export function generateAccessToken(user: { id: string; email: string; role: string; assignedState?: string | null; assignedLga?: string | null; assignedZone?: string | null; isCooperativeOnly?: boolean }, mfa = false) {
   return jwt.sign(
     {
       userId: user.id,
@@ -61,13 +65,14 @@ function generateAccessToken(user: { id: string; email: string; role: string; as
       assignedLga: user.assignedLga || null,
       assignedZone: user.assignedZone || null,
       isCooperativeOnly: user.isCooperativeOnly ?? false,
+      ...(mfa ? { mfa: true } : {}),
     },
     process.env.JWT_SECRET!,
     { expiresIn: (process.env.JWT_EXPIRES_IN || "15m") as any }
   );
 }
 
-function generateRefreshToken(userId: string) {
+export function generateRefreshToken(userId: string) {
   return jwt.sign(
     // jti keeps tokens unique when the same user logs in twice within one second
     { userId, jti: crypto.randomUUID() },
@@ -78,16 +83,16 @@ function generateRefreshToken(userId: string) {
 
 // Stored hashed (see utils/tokens.ts). Throws on failure: handing out a refresh
 // token that was never saved only produces a confusing logout later.
-async function saveRefreshToken(userId: string, token: string) {
+export async function saveRefreshToken(userId: string, token: string, mfa = false) {
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-  await db.insert(refreshTokens).values({ userId, token: hashToken(token), expiresAt });
+  await db.insert(refreshTokens).values({ userId, token: hashToken(token), expiresAt, mfa });
 }
 
 // Records a login / set-password / reset-password attempt for the
 // monitoring report. Never throws — monitoring must not break auth.
-async function recordLoginEvent(
+export async function recordLoginEvent(
   req: Request,
-  event: "login" | "set_password" | "reset_password",
+  event: "login" | "set_password" | "reset_password" | "mfa_setup" | "mfa_verify" | "mfa_reset",
   success: boolean,
   reason: string,
   user?: { id?: string | null; email?: string | null; role?: string | null },
@@ -139,12 +144,55 @@ async function reserveLoginAttempt(email: string): Promise<boolean> {
   return Number(row?.attempts ?? 0) <= MAX_LOGIN_ATTEMPTS_PER_EMAIL;
 }
 
-async function clearLoginAttempts(email: string) {
+export async function clearLoginAttempts(email: string) {
   try {
     await db.delete(loginAttemptCounters).where(eq(loginAttemptCounters.email, email));
   } catch (err) {
     console.warn("[auth] clearLoginAttempts warning:", err);
   }
+}
+
+// 2FA is needed for roles in MFA_REQUIRED_ROLES, and for anyone who has set it
+// up (e.g. a former admin), unless 2FA is switched off by a missing key.
+function needsMfa(user: { role: string; mfaSecretEnc: string | null }): boolean {
+  return mfaRequiredFor(user.role) || (!!user.mfaSecretEnc && MFA_CONFIGURED);
+}
+
+const MFA_UNAVAILABLE_MESSAGE =
+  "Sign-in for staff accounts is temporarily unavailable. Please contact the platform team.";
+
+// Issues a session after a successful sign-in (with or without 2FA).
+export async function completeSignIn(
+  req: Request,
+  user: typeof authUsers.$inferSelect,
+  mfa: boolean,
+): Promise<{ accessToken: string; refreshToken: string; role: string }> {
+  const accessToken = generateAccessToken(user, mfa);
+  const refreshToken = generateRefreshToken(user.id);
+  await saveRefreshToken(user.id, refreshToken, mfa);
+
+  try {
+    await db
+      .update(authUsers)
+      .set({ lastLoginAt: new Date() })
+      .where(eq(authUsers.id, user.id));
+  } catch (updateErr) {
+    console.warn("[auth] Failed to update lastLoginAt:", updateErr);
+  }
+
+  try {
+    await publishEvent(EVENTS.USER_LOGGED_IN, {
+      userId: user.id,
+      email: user.email,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (rabbitmqErr) {
+    console.error("[auth] Failed to publish user.logged_in event to RabbitMQ, continuing login:", rabbitmqErr);
+  }
+
+  await clearLoginAttempts(user.email.trim().toLowerCase());
+  await recordLoginEvent(req, "login", true, mfa ? "ok_mfa" : "ok", user);
+  return { accessToken, refreshToken, role: user.role };
 }
 
 router.post("/login", async (req: Request, res: Response) => {
@@ -199,32 +247,19 @@ router.post("/login", async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
-    const accessToken = generateAccessToken(user);
-    const refreshToken = generateRefreshToken(user.id);
-    await saveRefreshToken(user.id, refreshToken);
-
-    try {
-      await db
-        .update(authUsers)
-        .set({ lastLoginAt: new Date() })
-        .where(eq(authUsers.id, user.id));
-    } catch (updateErr) {
-      console.warn("[auth] Failed to update lastLoginAt:", updateErr);
+    // 2FA step: no tokens yet. The attempt counter is cleared only once the
+    // whole sign-in succeeds (routes/mfa.ts).
+    if (needsMfa(user)) {
+      if (!MFA_CONFIGURED) {
+        await recordLoginEvent(req, "login", false, "mfa_not_configured", user);
+        return res.status(503).json({ error: MFA_UNAVAILABLE_MESSAGE });
+      }
+      const challenge = await createMfaChallenge(user, "login");
+      await recordLoginEvent(req, "login", false, "mfa_pending", user);
+      return res.json(challenge);
     }
 
-    try {
-      await publishEvent(EVENTS.USER_LOGGED_IN, {
-        userId: user.id,
-        email: user.email,
-        timestamp: new Date().toISOString(),
-      });
-    } catch (rabbitmqErr) {
-      console.error("[auth] Failed to publish user.logged_in event to RabbitMQ, continuing login:", rabbitmqErr);
-    }
-
-    await clearLoginAttempts(cleanEmail);
-    await recordLoginEvent(req, "login", true, "ok", user);
-    return res.json({ accessToken, refreshToken, role: user.role });
+    return res.json(await completeSignIn(req, user, false));
   } catch (err: any) {
     console.error("[auth] login error:", err);
     await recordLoginEvent(req, "login", false, "server_error", { email: parsed.data.email });
@@ -270,7 +305,14 @@ router.post("/refresh", async (req: Request, res: Response) => {
       return res.status(401).json({ error: "User not found or inactive" });
     }
 
-    const accessToken = generateAccessToken(user);
+    // A session from before 2FA (or from before the user's role needed it)
+    // ends here: the user signs in again with 2FA.
+    if (mfaRequiredFor(user.role) && !stored.mfa) {
+      await db.delete(refreshTokens).where(eq(refreshTokens.id, stored.id));
+      return res.status(401).json({ error: "Please sign in again with two-step verification.", code: "mfa_required" });
+    }
+
+    const accessToken = generateAccessToken(user, stored.mfa);
 
     // Clients that store the rotated token send { rotate: true } (the website
     // does). Older clients (e.g. the shop app) keep their current token until
@@ -283,7 +325,7 @@ router.post("/refresh", async (req: Request, res: Response) => {
     // grace period, so a stolen refresh token stops working once the real
     // user's browser refreshes.
     const newRefreshToken = generateRefreshToken(user.id);
-    await saveRefreshToken(user.id, newRefreshToken);
+    await saveRefreshToken(user.id, newRefreshToken, stored.mfa);
     const graceEnd = new Date(Date.now() + REFRESH_ROTATION_GRACE_MS);
     if (stored.expiresAt > graceEnd) {
       await db.update(refreshTokens).set({ expiresAt: graceEnd }).where(eq(refreshTokens.id, stored.id));
@@ -409,6 +451,15 @@ router.post("/set-password", async (req: Request, res: Response) => {
       .from(authUsers)
       .where(eq(authUsers.id, setupToken.userId))
       .limit(1);
+
+    // Staff roles set up 2FA (or enter a code) before getting a session.
+    if (needsMfa(user)) {
+      await recordLoginEvent(req, "set_password", true, "ok", user);
+      if (!MFA_CONFIGURED) {
+        return res.status(503).json({ error: "Your password is set. " + MFA_UNAVAILABLE_MESSAGE });
+      }
+      return res.json(await createMfaChallenge(user, "set_password"));
+    }
 
     const accessToken = generateAccessToken(user);
     const refreshToken = generateRefreshToken(user.id);
@@ -877,6 +928,7 @@ router.get("/me", async (req: Request, res: Response) => {
         isCooperativeOnly: authUsers.isCooperativeOnly,
         isActive: authUsers.isActive,
         revokedAt: authUsers.revokedAt,
+        mfaEnabledAt: authUsers.mfaEnabledAt,
       })
       .from(authUsers)
       .where(eq(authUsers.id, userId))
@@ -894,6 +946,7 @@ router.get("/me", async (req: Request, res: Response) => {
       scope: resolveScope(user),
       isCooperativeOnly: user.isCooperativeOnly,
       permissions: resolvePermissions(user),
+      mfa: { required: mfaRequiredFor(user.role), enabled: !!user.mfaEnabledAt },
     });
   } catch (err) {
     console.error("[auth] me error:", err);

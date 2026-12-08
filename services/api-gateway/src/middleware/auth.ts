@@ -4,7 +4,8 @@ import jwt from "jsonwebtoken";
 // The single list of roles the platform issues in access tokens.
 // Note: a "trainee" with an assigned cooperative location (state/LGA/zone) also
 // passes requireRole("coordinator") — see requireRole below.
-export const ROLES = ["trainee", "trainer", "lead_trainer", "coordinator", "admin", "sub_admin", "corper"] as const;
+// applicant_verifier: reads shortlisted applicants in one state (/api/verification/*).
+export const ROLES = ["trainee", "trainer", "lead_trainer", "coordinator", "admin", "sub_admin", "corper", "applicant_verifier"] as const;
 export type Role = (typeof ROLES)[number];
 
 interface JwtPayload {
@@ -15,6 +16,8 @@ interface JwtPayload {
   assignedLga?: string | null;
   assignedZone?: string | null;
   isCooperativeOnly?: boolean;
+  // Set by auth-service only when the session passed two-step verification.
+  mfa?: boolean;
 }
 
 declare global {
@@ -111,6 +114,59 @@ export function optionalAuthenticate(req: Request, res: Response, next: NextFunc
     req.headers["x-user-is-cooperative-only"] = payload.isCooperativeOnly ? "true" : "false";
   } catch {
     // Optional auth - let invalid tokens pass through as unauthenticated public requests
+  }
+  next();
+}
+
+// ─────────────────────────────────────────────
+// Two-step verification (2FA)
+//
+// Roles in MFA_REQUIRED_ROLES must have signed in with 2FA: their access tokens
+// carry mfa: true (auth-service routes/mfa.ts). Any other token for these roles
+// is refused on every route, including routes that pass the token on to a
+// service that checks it itself. Keep MFA_REQUIRED_ROLES the same as on
+// auth-service. Unset: admin,sub_admin,applicant_verifier. "none": off.
+// ─────────────────────────────────────────────
+function parseMfaRoles(raw: string | undefined): Set<string> {
+  if (raw === undefined || raw.trim() === "") return new Set(["admin", "sub_admin", "applicant_verifier"]);
+  if (raw.trim().toLowerCase() === "none") return new Set();
+  return new Set(raw.split(",").map((r) => r.trim().toLowerCase()).filter(Boolean));
+}
+
+const MFA_REQUIRED_ROLES = parseMfaRoles(process.env.MFA_REQUIRED_ROLES);
+
+// Sign-in steps, and sign-out, work before the 2FA step is done.
+const MFA_EXEMPT_PATHS = new Set([
+  "/api/auth/login",
+  "/api/auth/refresh",
+  "/api/auth/logout",
+  "/api/auth/set-password",
+  "/api/auth/reset-password",
+  "/api/auth/forgot-password",
+  "/api/auth/resend-setup",
+  "/api/auth/verify",
+  "/api/auth/mfa/setup/start",
+  "/api/auth/mfa/setup/confirm",
+  "/api/auth/mfa/verify",
+]);
+
+export function enforceMfa(req: Request, res: Response, next: NextFunction) {
+  if (MFA_REQUIRED_ROLES.size === 0) return next();
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith("Bearer ")) return next();
+  if (MFA_EXEMPT_PATHS.has(req.path)) return next();
+
+  let payload: Partial<JwtPayload> | null = null;
+  try {
+    payload = jwt.verify(authHeader.split(" ")[1], process.env.JWT_SECRET!) as Partial<JwtPayload>;
+  } catch {
+    // Invalid or expired: left to authenticate / the service, as before.
+    return next();
+  }
+
+  const role = String(payload?.role || "").toLowerCase();
+  if (MFA_REQUIRED_ROLES.has(role) && payload?.mfa !== true) {
+    return res.status(401).json({ error: "Please sign in again with two-step verification.", code: "mfa_required" });
   }
   next();
 }

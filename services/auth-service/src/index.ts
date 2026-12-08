@@ -7,6 +7,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { connectRabbitMQ, subscribeToEvent } from "./rabbitmq";
 import authRouter from "./routes/auth";
+import mfaRouter from "./routes/mfa";
 import { handleUserCreated } from "./listeners/userCreated.listener";
 import { handleUserDeactivated } from "./listeners/userDeactivated.listener";
 import { handleUserUpdated } from "./listeners/userUpdated.listener";
@@ -85,11 +86,53 @@ app.use(requireInternalSecret("auth-service"));
 
 app.use("/auth", authRouter);
 app.use("/api/auth", authRouter);
+app.use("/auth", mfaRouter);
+app.use("/api/auth", mfaRouter);
 
 // ─────────────────────────────────────────────
 // START
 // ─────────────────────────────────────────────
+// 2FA columns and tables (same as migration 0008_mfa). Sign-in reads these
+// columns, so they are made sure of before the service accepts requests, in
+// case the migration has not been run yet. Every statement is IF NOT EXISTS.
+async function ensureMfaSchema() {
+  await queryClient.unsafe(`
+    ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS mfa_secret_enc TEXT;
+    ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS mfa_enabled_at TIMESTAMP;
+    ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS mfa_last_step BIGINT;
+    ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS mfa BOOLEAN NOT NULL DEFAULT false;
+    CREATE TABLE IF NOT EXISTS mfa_challenges (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+      token TEXT NOT NULL UNIQUE,
+      purpose VARCHAR(10) NOT NULL,
+      event VARCHAR(20) NOT NULL,
+      pending_secret_enc TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TIMESTAMP NOT NULL,
+      used_at TIMESTAMP,
+      created_at TIMESTAMP NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS mfa_challenges_user_idx ON mfa_challenges (user_id);
+    CREATE INDEX IF NOT EXISTS mfa_challenges_expires_at_idx ON mfa_challenges (expires_at);
+    CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      used_at TIMESTAMP,
+      created_at TIMESTAMP NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS mfa_recovery_codes_user_code_idx ON mfa_recovery_codes (user_id, code_hash);
+  `);
+}
+
 async function bootstrap() {
+  try {
+    await ensureMfaSchema();
+  } catch (err) {
+    console.error("[auth-service] 2FA schema check failed (run migration 0008_mfa):", err);
+  }
+
   app.listen(PORT, HOST, () => {
     console.log(`[auth-service] Running on ${HOST}:${PORT}`);
 
@@ -113,11 +156,16 @@ async function bootstrap() {
   const pruneLoginCounters = () =>
     queryClient`DELETE FROM login_attempt_counters WHERE window_start < now() - interval '1 day'`
       .catch((err: any) => console.warn("[auth-service] login_attempt_counters prune warning:", err));
+  const pruneMfaChallenges = () =>
+    queryClient`DELETE FROM mfa_challenges WHERE expires_at < now() - interval '1 day'`
+      .catch((err: any) => console.warn("[auth-service] mfa_challenges prune warning:", err));
   pruneLoginEvents();
   pruneLoginCounters();
+  pruneMfaChallenges();
   setInterval(() => {
     pruneLoginEvents();
     pruneLoginCounters();
+    pruneMfaChallenges();
   }, 24 * 60 * 60 * 1000).unref();
 }
 
