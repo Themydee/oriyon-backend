@@ -1,0 +1,8 @@
+{
+  "_comment": "Exam proctoring rules (T11). AWAITING ORIYON CONFIRMATION: the values below are defaults, not agreed policy. The server sends them to the exam page with the session, and counts violations with them. fullscreenGraceSeconds: time to return to fullscreen before it counts as a violation (and again for every further period outside fullscreen). hiddenIgnoreSeconds: the page being hidden (tab switch, screen lock, call, notification shade) for less than this is recorded but not counted. maxViolations: counted violations that auto-submit the exam. Any change here must also change version.",
+  "version": "2026-12-07-draft",
+  "confirmed": false,
+  "fullscreenGraceSeconds": 10,
+  "hiddenIgnoreSeconds": 10,
+  "maxViolations": 3
+}

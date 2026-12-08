@@ -6,6 +6,7 @@ import multer from "multer";
 import { db } from "../index";
 import { weeks, lessons, progress, physicalSessions, sessionGroups, quizzes, quizAttempts, week12Codes, week12Checkins, practicalCheckins, practicalCodes, exams, examQuestions, examSessions, examAnswers, examViolations, examEligibilityOverrides, platformTutorials, appeals, readings, trainerLessonReports, trainerReportAttachments, trainerReportAuditLogs } from "../db/schema";
 import { publishEvent } from "../rabbitmq";
+import { PROCTORING, publicProctoring, countsAsViolation } from "../utils/examProctoring";
 import { internalHeaders, hasValidInternalSecret } from "../middleware/internalAuth";
 import {
   MAX_ATTACHMENT_BYTES,
@@ -3147,6 +3148,140 @@ async function scoreMcqAnswers(sessionId: string): Promise<number> {
 }
  
 // ─────────────────────────────────────────────
+// HELPERS — exams whose time ran out
+//
+// closeTimedOutSession: closes an in-progress session past its deadline and
+// scores it like a late submit (MCQ scored, fully marked when there are no
+// short/essay questions). Used when a trainee resumes or autosaves after the
+// deadline, and by the sweep for abandoned exams (src/index.ts). The status
+// change is claimed first, so two callers never both score or both notify.
+//
+// repairUnscoredTimedOutSessions: sessions closed as timed_out by older code
+// were never scored (mcq_score is null). Reports them; scores them with apply.
+// ─────────────────────────────────────────────
+async function scoreClosedSession(sessionId: string): Promise<{ mcqScore: number; hasPending: boolean }> {
+  const mcqScore = await scoreMcqAnswers(sessionId);
+  const pendingCount = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(examAnswers)
+    .innerJoin(examQuestions, eq(examAnswers.questionId, examQuestions.id))
+    .where(
+      and(
+        eq(examAnswers.sessionId, sessionId),
+        sql`${examQuestions.type} IN ('short_answer', 'essay')`
+      )
+    );
+  const hasPending = Number(pendingCount[0].count) > 0;
+  await db
+    .update(examSessions)
+    .set({
+      mcqScore,
+      score: hasPending ? null : mcqScore,
+      isFullyMarked: !hasPending,
+      updatedAt: new Date(),
+    })
+    .where(eq(examSessions.id, sessionId));
+  return { mcqScore, hasPending };
+}
+
+// notify: false skips the exam.submitted event (old abandoned exams found by
+// the first sweep shouldn't email trainees weeks later).
+export async function closeTimedOutSession(sessionId: string, opts: { notify?: boolean } = {}): Promise<boolean> {
+  const now = new Date();
+  const [claimed] = await db
+    .update(examSessions)
+    .set({ status: "timed_out", submittedAt: now, updatedAt: now })
+    .where(
+      and(
+        eq(examSessions.id, sessionId),
+        eq(examSessions.status, "in_progress"),
+        lte(examSessions.deadlineAt, now)
+      )
+    )
+    .returning();
+  if (!claimed) return false; // closed by someone else, or not due yet
+
+  // If scoring fails here, the start-up repair (EXAM_TIMEOUT_REPAIR) finds it.
+  const { mcqScore, hasPending } = await scoreClosedSession(claimed.id);
+  if (opts.notify === false) return true;
+
+  try {
+    const user = await fetchUser(claimed.userId);
+    await publishEvent("exam.submitted", {
+      userId: claimed.userId,
+      examId: claimed.examId,
+      sessionId: claimed.id,
+      mcqScore,
+      hasPending,
+      timedOut: true,
+      email: user?.email ?? null,
+      firstName: user?.firstName ?? null,
+    });
+  } catch (err) {
+    console.error(`[exam-timeout] Closed ${claimed.id} but could not publish exam.submitted:`, err);
+  }
+  return true;
+}
+
+// Abandoned exams: in progress, more than 2 minutes past the deadline (time
+// for a last submit to arrive). At most 20 rounds of 50 per run. Only exams
+// that ended in the last 24 hours send the usual "exam submitted" event.
+export async function sweepTimedOutExamSessions(): Promise<number> {
+  const BATCH = 50;
+  let closed = 0;
+  for (let round = 0; round < 20; round++) {
+    const due = await db
+      .select({ id: examSessions.id, deadlineAt: examSessions.deadlineAt })
+      .from(examSessions)
+      .where(
+        and(
+          eq(examSessions.status, "in_progress"),
+          lte(examSessions.deadlineAt, new Date(Date.now() - 2 * 60 * 1000))
+        )
+      )
+      .orderBy(asc(examSessions.deadlineAt))
+      .limit(BATCH);
+    if (due.length === 0) break;
+    for (const s of due) {
+      try {
+        const recent = s.deadlineAt.getTime() > Date.now() - 24 * 60 * 60 * 1000;
+        if (await closeTimedOutSession(s.id, { notify: recent })) closed++;
+      } catch (err) {
+        console.error(`[exam-timeout] Could not close session ${s.id}:`, err);
+      }
+    }
+    if (due.length < BATCH) break;
+  }
+  if (closed > 0) console.log(`[exam-timeout] Closed ${closed} exam session(s) past their deadline.`);
+  return closed;
+}
+
+// No notification is sent for these: they closed long ago.
+export async function repairUnscoredTimedOutSessions(apply: boolean): Promise<void> {
+  const rows = await db
+    .select({ id: examSessions.id })
+    .from(examSessions)
+    .where(and(eq(examSessions.status, "timed_out"), isNull(examSessions.mcqScore)));
+  if (rows.length === 0) return;
+  if (!apply) {
+    console.warn(
+      `[exam-timeout] ${rows.length} timed-out exam session(s) have no score. Set EXAM_TIMEOUT_REPAIR=apply and restart to score them.`
+    );
+    return;
+  }
+  let fixed = 0;
+  for (const r of rows) {
+    try {
+      await scoreClosedSession(r.id);
+      fixed++;
+    } catch (err) {
+      console.error(`[exam-timeout] Could not score session ${r.id}:`, err);
+    }
+  }
+  console.log(`[exam-timeout] Scored ${fixed} of ${rows.length} timed-out exam session(s) that had no score.`);
+}
+
+// ─────────────────────────────────────────────
 // HELPER — check if all short/essay answers are
 // marked, and if so, finalize the session score
 // ─────────────────────────────────────────────
@@ -4040,15 +4175,8 @@ examsRouter.post(
         if (existing.status === "in_progress") {
           const now = new Date();
           if (now > existing.deadlineAt) {
-            // Deadline passed server-side — auto-submit and block
-            await db
-              .update(examSessions)
-              .set({
-                status: "timed_out",
-                submittedAt: now,
-                updatedAt: now,
-              })
-              .where(eq(examSessions.id, existing.id));
+            // Deadline passed server-side — close (and score) it, then block
+            await closeTimedOutSession(existing.id);
  
             return res
               .status(403)
@@ -4094,6 +4222,7 @@ examsRouter.post(
             questions: shuffledQuestions,
             savedAnswers: answers,
             resumed: true,
+            proctoring: publicProctoring(),
           });
         }
  
@@ -4186,6 +4315,7 @@ examsRouter.post(
         questions: shuffledQuestions,
         savedAnswers: [],
         resumed: false,
+        proctoring: publicProctoring(),
       });
     } catch (err) {
       console.error(err);
@@ -4228,10 +4358,7 @@ examsRouter.patch(
  
       // Server-side deadline check
       if (new Date() > session.deadlineAt) {
-        await db
-          .update(examSessions)
-          .set({ status: "timed_out", submittedAt: new Date(), updatedAt: new Date() })
-          .where(eq(examSessions.id, session.id));
+        await closeTimedOutSession(session.id);
         return res
           .status(403)
           .json({ error: "Time expired. Exam auto-submitted." });
@@ -4391,12 +4518,18 @@ examsRouter.post(
 );
  
 // POST /lms/exams/sessions/:sessionId/violations
-// Records a violation. Auto-submits if violationCount reaches 3.
+// Records a proctoring event. Rules come from config/exam-proctoring.json
+// (utils/examProctoring.ts): a short hidden period is recorded but not
+// counted; counted events auto-submit at maxViolations.
+// The page sends its current answers with the event, and they are saved
+// first, so an auto-submit never loses work typed since the last autosave.
 examsRouter.post(
   "/sessions/:sessionId/violations",
   async (req: Request, res: Response) => {
     const schema = z.object({
       type: z.enum(["tab_switch", "fullscreen_exit", "devtools", "copy_paste"]),
+      durationMs: z.number().int().min(0).max(24 * 60 * 60 * 1000).optional(),
+      answers: z.record(z.string().uuid(), z.string().max(50000)).optional(),
     });
  
     const parsed = schema.safeParse(req.body);
@@ -4417,21 +4550,54 @@ examsRouter.post(
       if (session.status !== "in_progress") {
         return res.json({ message: "Session already closed" });
       }
- 
-      // Log the violation
+      // After the deadline the timer (or the next autosave) closes the exam; events no longer count.
+      if (new Date() > session.deadlineAt) {
+        return res.status(409).json({ error: "Time expired.", code: "deadline_passed" });
+      }
+
+      const now = new Date();
+      const { type, durationMs, answers } = parsed.data;
+
+      // Save the page's answers first (rows were pre-created at session start).
+      if (answers) {
+        for (const [questionId, answerText] of Object.entries(answers)) {
+          await db
+            .update(examAnswers)
+            .set({ answerText, updatedAt: now })
+            .where(and(eq(examAnswers.sessionId, session.id), eq(examAnswers.questionId, questionId)));
+        }
+      }
+
+      const counted = countsAsViolation(type, durationMs);
+      const maxViolations = PROCTORING.maxViolations;
+
       await db
         .insert(examViolations)
-        .values({ sessionId: session.id, type: parsed.data.type });
- 
-      const newCount = session.violationCount + 1;
- 
-      await db
+        .values({ sessionId: session.id, type, durationMs: durationMs ?? null, counted });
+
+      if (!counted) {
+        return res.json({
+          autoSubmitted: false,
+          counted: false,
+          violationCount: session.violationCount,
+          maxViolations,
+          remaining: Math.max(0, maxViolations - session.violationCount),
+        });
+      }
+
+      // One step, so two events at once are both counted.
+      const [bumped] = await db
         .update(examSessions)
-        .set({ violationCount: newCount, updatedAt: new Date() })
-        .where(eq(examSessions.id, session.id));
- 
-      // Auto-submit at 3 violations
-      if (newCount >= 3) {
+        .set({ violationCount: sql`${examSessions.violationCount} + 1`, updatedAt: now })
+        .where(and(eq(examSessions.id, session.id), eq(examSessions.status, "in_progress")))
+        .returning({ violationCount: examSessions.violationCount });
+
+      if (!bumped) {
+        return res.json({ message: "Session already closed" });
+      }
+      const newCount = bumped.violationCount;
+
+      if (newCount >= maxViolations) {
         const mcqScore = await scoreMcqAnswers(session.id);
  
         const pendingCount = await db
@@ -4449,19 +4615,25 @@ examsRouter.post(
           );
  
         const hasPending = Number(pendingCount[0].count) > 0;
-        const now = new Date();
+        const submittedAt = new Date();
  
-        await db
+        const [closed] = await db
           .update(examSessions)
           .set({
             status: "auto_submitted",
-            submittedAt: now,
+            submittedAt,
             mcqScore,
             score: hasPending ? null : mcqScore,
             isFullyMarked: !hasPending,
-            updatedAt: now,
+            updatedAt: submittedAt,
           })
-          .where(eq(examSessions.id, session.id));
+          .where(and(eq(examSessions.id, session.id), eq(examSessions.status, "in_progress")))
+          .returning({ id: examSessions.id });
+
+        // Another request (a submit, or a second event) closed it first.
+        if (!closed) {
+          return res.json({ message: "Session already closed" });
+        }
  
         const user = await fetchUser(session.userId);
         await publishEvent("exam.auto_submitted", {
@@ -4476,15 +4648,21 @@ examsRouter.post(
  
         return res.json({
           autoSubmitted: true,
+          counted: true,
           violationCount: newCount,
+          maxViolations,
+          mcqScore,
+          pendingMarks: hasPending,
           message: "Exam auto-submitted due to repeated violations.",
         });
       }
  
       return res.json({
         autoSubmitted: false,
+        counted: true,
         violationCount: newCount,
-        remaining: 3 - newCount,
+        maxViolations,
+        remaining: maxViolations - newCount,
       });
     } catch (err) {
       console.error(err);

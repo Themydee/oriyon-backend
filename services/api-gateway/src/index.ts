@@ -227,6 +227,28 @@ const idUploadLimiter = rateLimit({
   message: { error: "Too many uploads. Please wait 15 minutes and try again." },
 });
 
+// Closing ceremony — keyed on the real visitor IP (requests arrive via the
+// Next.js rewrite, so req.ip is a proxy). The name search fires as people type
+// (debounced on the page), so it gets a higher allowance than submitting.
+const closingSearchLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 150,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `cc-search:${resolveClientIp(req)}`,
+  message: { error: "Too many searches. Please wait a few minutes and try again." },
+});
+const closingRegisterLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `cc-register:${resolveClientIp(req)}`,
+  message: { error: "Too many attempts. Please wait 15 minutes and try again." },
+});
+
 // Application email verification codes — 15 requests per 15 minutes per real
 // visitor IP (sending and checking codes share it). The service also allows at
 // most 5 codes per email address per 10 minutes and 5 tries per code.
@@ -409,6 +431,43 @@ app.patch(
   authenticate,
   keepPath,
   createProxyMiddleware({ ...PROXY_DEFAULTS, target: AUTH_SERVICE_URL, changeOrigin: true }),
+);
+// Current user's role, scope and portal permissions (auth-service GET /auth/me).
+// The frontend reads these instead of decoding the token or keeping role lists.
+app.get(
+  "/api/me",
+  sessionLimiter,
+  authenticate,
+  keepPath,
+  createProxyMiddleware({
+    ...PROXY_DEFAULTS,
+    target: AUTH_SERVICE_URL,
+    changeOrigin: true,
+    pathRewrite: { "^/api/me": "/auth/me" },
+  }),
+);
+
+// ─────────────────────────────────────────────
+// CLOSING CEREMONY (user-service)
+// ─────────────────────────────────────────────
+app.get(
+  "/api/closing-ceremony/members",
+  closingSearchLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
+app.post(
+  "/api/closing-ceremony/registrations",
+  closingRegisterLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
+app.get(
+  "/api/closing-ceremony/admin/registrations",
+  authenticate,
+  requireRole("admin", "sub_admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
 );
 
 // ─────────────────────────────────────────────
