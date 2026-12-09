@@ -718,6 +718,12 @@ export const applicationVerifications = pgTable(
     notes: text("notes"),
     rubricVersion: varchar("rubric_version", { length: 50 }).notNull(),
     correctsId: uuid("corrects_id"),
+    // Scorecard extras (migration 0026): fare per return trip in whole naira
+    // as the applicant stated it (not a payment), the phone test result and
+    // the phone test it refers to.
+    fareNgn: integer("fare_ngn"),
+    digitalTask: varchar("digital_task", { length: 20 }),
+    phoneTestId: uuid("phone_test_id"),
     source: varchar("source", { length: 20 }).notNull().default("portal"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
@@ -727,6 +733,65 @@ export const applicationVerifications = pgTable(
     correctsIdx: uniqueIndex("idx_application_verifications_corrects")
       .on(table.correctsId)
       .where(sql`${table.correctsId} IS NOT NULL`),
+  })
+);
+
+// Live phone tests on verification calls (migration 0026, utils/phoneTest.ts).
+// Never deleted; a new test for the same applicant sets cancelled_at on the old.
+export const verificationPhoneTests = pgTable(
+  "verification_phone_tests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    applicationId: uuid("application_id").notNull(),
+    startedById: varchar("started_by_id", { length: 100 }),
+    startedByEmail: varchar("started_by_email", { length: 255 }),
+    code: varchar("code", { length: 10 }).notNull(),
+    word: varchar("word", { length: 30 }).notNull(),
+    openTokenHash: varchar("open_token_hash", { length: 64 }),
+    answers: jsonb("answers"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    expiresAt: timestamp("expires_at").notNull(),
+    openedAt: timestamp("opened_at"),
+    submittedAt: timestamp("submitted_at"),
+    cancelledAt: timestamp("cancelled_at"),
+  },
+  (table) => ({
+    codeIdx: index("idx_verification_phone_tests_code").on(table.code, table.expiresAt),
+    appCreatedIdx: index("idx_verification_phone_tests_app_created").on(table.applicationId, table.createdAt),
+    tokenIdx: index("idx_verification_phone_tests_token").on(table.openTokenHash),
+  })
+);
+
+// Call bookings for the verification team (migration 0027,
+// utils/verificationBooking.ts). Never deleted; at most one open row per
+// applicant. Moving a booking ends the old row and adds one with replaces_id.
+export const verificationBookings = pgTable(
+  "verification_bookings",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    applicationId: uuid("application_id").notNull(),
+    verifierId: varchar("verifier_id", { length: 100 }).notNull(),
+    verifierEmail: varchar("verifier_email", { length: 255 }),
+    // Shown to colleagues ("Booked by Aisha"); looked up from user-service when booking.
+    verifierFirstName: varchar("verifier_first_name", { length: 100 }),
+    slotAt: timestamp("slot_at").notNull(),
+    note: text("note"),
+    createdById: varchar("created_by_id", { length: 100 }),
+    createdByEmail: varchar("created_by_email", { length: 255 }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    replacesId: uuid("replaces_id"),
+    endedAt: timestamp("ended_at"),
+    endReason: varchar("end_reason", { length: 20 }),
+    endedById: varchar("ended_by_id", { length: 100 }),
+    endedByEmail: varchar("ended_by_email", { length: 255 }),
+    cancelReason: text("cancel_reason"),
+  },
+  (table) => ({
+    liveIdx: uniqueIndex("idx_verification_bookings_live")
+      .on(table.applicationId)
+      .where(sql`${table.endedAt} IS NULL`),
+    verifierSlotIdx: index("idx_verification_bookings_verifier_slot").on(table.verifierId, table.slotAt),
+    appCreatedIdx: index("idx_verification_bookings_app_created").on(table.applicationId, table.createdAt),
   })
 );
 

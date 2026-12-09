@@ -1,0 +1,13 @@
+{
+  "version": "2026-12-09",
+  "_comment": "The live phone test on verification calls (question 11). The verifier starts a test, reads out the code, the applicant opens /check, types it and fills in a short form. Words are read out on the call and typed back: keep them short, common and easy to spell. Changing anything here needs a service restart.",
+  "codeLength": 6,
+  "expiresMinutes": 10,
+  "submitGraceMinutes": 5,
+  "words": ["GOAT", "SHEEP", "FARM", "GRASS", "WATER", "MARKET", "HERD", "FEED", "MILK", "FENCE", "BARN", "SEED"],
+  "deviceOptions": [
+    { "id": "phone", "label": "Phone" },
+    { "id": "tablet", "label": "Tablet" },
+    { "id": "computer", "label": "Computer" }
+  ]
+}

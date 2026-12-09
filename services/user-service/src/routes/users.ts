@@ -940,6 +940,33 @@ userRouter.get("/me/referral-code", async (req: Request, res: Response) => {
   }
 });
 
+// GET /users/me/first-name
+// The caller's own first name. Called service-to-service by
+// applications-service when a verifier books a call, so colleagues see who
+// holds the booking. Not exposed through the gateway.
+userRouter.get("/me/first-name", async (req: Request, res: Response) => {
+  const caller = getCaller(req);
+  if (!caller.userId && !caller.email) return res.status(401).json({ error: "Unauthorized" });
+  try {
+    let row: { firstName: string | null } | undefined;
+    if (caller.userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(caller.userId)) {
+      [row] = await db.select({ firstName: users.firstName }).from(users).where(eq(users.id, caller.userId)).limit(1);
+    }
+    if (!row && caller.email) {
+      [row] = await db
+        .select({ firstName: users.firstName })
+        .from(users)
+        .where(sql`LOWER(TRIM(${users.email})) = ${caller.email}`)
+        .limit(1);
+    }
+    res.set("Cache-Control", "no-store");
+    return res.json({ firstName: row?.firstName?.trim() || null });
+  } catch (err) {
+    console.error("GET /users/me/first-name error:", err);
+    return res.status(500).json({ error: "Failed to load your name" });
+  }
+});
+
 // POST /users/:id/referral-code
 // Admin only. Gives an existing user a personal referral code if they don't
 // have one (only for the roles in REFERRAL_ROLES) and returns it. Never

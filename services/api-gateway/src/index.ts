@@ -312,6 +312,30 @@ const verificationLimiter = rateLimit({
   message: { error: "Too many requests. Please wait a few minutes and try again." },
 });
 
+// Live phone test on verification calls (public /check page). Keyed on the
+// real visitor IP; generous because many applicants may share a proxy address.
+// Codes are 6 digits and live for 10 minutes, so guessing one is impractical.
+const phoneTestPublicLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: Math.max(10, Number(process.env.PHONE_TEST_RATE_LIMIT_MAX) || 120),
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `phone-test:${resolveClientIp(req)}`,
+  message: { error: "Too many tries. Please wait a few minutes and try again." },
+});
+
+// The call form polls the phone test every few seconds while it is live.
+const phoneTestPollLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 600,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false, xForwardedForHeader: false },
+  keyGenerator: (req) => `phone-test-poll:${(req as Request).user?.userId || resolveClientIp(req)}`,
+  message: { error: "Too many requests. Please wait a few minutes and try again." },
+});
+
 // Backward-compatibility aliases
 const limiter = generalLimiter;
 
@@ -544,6 +568,18 @@ app.post(
   }),
 );
 
+// Public: the /check page during a verification call. The code read out on
+// the call is the only key; nothing about the applicant is returned.
+app.post(
+  ["/api/applications/phone-test/open", "/api/applications/phone-test/submit"],
+  phoneTestPublicLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+
 // Government ID upload for /apply (public). The service checks and stores the
 // file privately and returns only an id. The multipart body is streamed through.
 // Public: email verification for the application form (layer 4)
@@ -682,6 +718,53 @@ app.get(
 // Record a verification call (insert-only; the service validates it against the rubric).
 app.post(
   "/api/verification/applications/:id/attempts",
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
+  verificationLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Call bookings: book, move or cancel (verifier who booked, or admin; the
+// service checks who may change what).
+app.post(
+  ["/api/verification/applications/:id/booking", "/api/verification/applications/:id/booking/cancel"],
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
+  verificationLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Bookings per verifier (admin only). Counts by email, no applicant data.
+app.get(
+  "/api/verification/bookings/summary",
+  authenticate,
+  requireRole("admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+// Live phone test: start one (verifier) and poll its result.
+app.get(
+  "/api/verification/applications/:id/phone-test",
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
+  phoneTestPollLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
+app.post(
+  "/api/verification/applications/:id/phone-test",
   authenticate,
   requireRole("applicant_verifier", "admin"),
   verificationLimiter,

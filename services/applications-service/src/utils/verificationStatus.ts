@@ -18,10 +18,10 @@
 
 import { sql, SQL } from "drizzle-orm";
 import { applications } from "../db/schema";
-import { RUBRIC } from "./verificationRubric";
+import { OUTCOME_IDS, RUBRIC } from "./verificationRubric";
 
 export const VERIFICATION_STATES = ["not_called", "in_progress", "unreachable", "refused", "reached"] as const;
-export const VERIFICATION_OUTCOMES = ["recommend", "waitlist", "decline", "escalate"] as const;
+export const VERIFICATION_OUTCOMES = OUTCOME_IDS;
 export const VERIFICATION_FILTERS = [...VERIFICATION_STATES, ...VERIFICATION_OUTCOMES] as const;
 export type VerificationFilter = (typeof VERIFICATION_FILTERS)[number];
 
