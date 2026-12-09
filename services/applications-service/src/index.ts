@@ -29,6 +29,7 @@ import applicationExportRouter from "./routes/applicationExport";
 import verificationRouter from "./routes/verification";
 import referralsRouter from "./routes/referrals";
 import phoneTestRouter from "./routes/phoneTest";
+import cohortReleaseRouter from "./routes/cohortRelease";
 import { deleteUnattachedIdDocuments } from "./services/idDocuments";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
@@ -63,6 +64,8 @@ app.use("/applications", applicationExportRouter);
 app.use("/api/applications", applicationExportRouter);
 // Referral link opens and a verifier's own numbers (before the main router,
 // whose /:id routes would otherwise see "referrals" as an id).
+app.use("/applications", cohortReleaseRouter);
+app.use("/api/applications", cohortReleaseRouter);
 app.use("/applications", phoneTestRouter);
 app.use("/api/applications", phoneTestRouter);
 app.use("/applications", referralsRouter);

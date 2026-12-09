@@ -1316,6 +1316,73 @@ progressRouter.post("/cohort-history", async (req: Request, res: Response) => {
   }
 });
 
+// POST /lms/progress/cohort-activity  Body: { cohortId, userIds }
+// What each person did in one cohort: lessons completed, quiz attempts, exams
+// started (exams of that cohort), practical and week-12 check-ins, and when
+// they last did any of these. Counts only. Used by user-service's cohort
+// review (admin page); staff or internal callers only, not exposed via the gateway.
+progressRouter.post("/cohort-activity", async (req: Request, res: Response) => {
+  if (!isStaffRole(req) && !hasValidInternalSecret(req)) return staffOnly(res);
+  const parsed = z
+    .object({ cohortId: z.string().uuid(), userIds: z.array(z.string().uuid()).min(1).max(1000) })
+    .safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  const { cohortId, userIds } = parsed.data;
+
+  try {
+    const [lessonRows, quizRows, examRows, practicalRows, week12Rows] = await Promise.all([
+      db
+        .select({ userId: progress.userId, n: sql<number>`count(*)::int`, last: sql<string | null>`max(${progress.completedAt})` })
+        .from(progress)
+        .where(and(eq(progress.cohortId, cohortId), eq(progress.completed, true), inArray(progress.userId, userIds)))
+        .groupBy(progress.userId),
+      db
+        .select({ userId: quizAttempts.userId, n: sql<number>`count(*)::int`, last: sql<string | null>`max(${quizAttempts.attemptedAt})` })
+        .from(quizAttempts)
+        .where(and(eq(quizAttempts.cohortId, cohortId), inArray(quizAttempts.userId, userIds)))
+        .groupBy(quizAttempts.userId),
+      db
+        .select({ userId: examSessions.userId, n: sql<number>`count(*)::int`, last: sql<string | null>`max(${examSessions.startedAt})` })
+        .from(examSessions)
+        .innerJoin(exams, eq(exams.id, examSessions.examId))
+        .where(and(eq(exams.cohortId, cohortId), inArray(examSessions.userId, userIds)))
+        .groupBy(examSessions.userId),
+      db
+        .select({ userId: practicalCheckins.userId, n: sql<number>`count(*)::int`, last: sql<string | null>`max(${practicalCheckins.checkedInAt})` })
+        .from(practicalCheckins)
+        .where(and(eq(practicalCheckins.cohortId, cohortId), inArray(practicalCheckins.userId, userIds)))
+        .groupBy(practicalCheckins.userId),
+      db
+        .select({ userId: week12Checkins.userId, n: sql<number>`count(*)::int`, last: sql<string | null>`max(${week12Checkins.checkedInAt})` })
+        .from(week12Checkins)
+        .where(and(eq(week12Checkins.cohortId, cohortId), inArray(week12Checkins.userId, userIds)))
+        .groupBy(week12Checkins.userId),
+    ]);
+
+    type Activity = { lessons: number; quizzes: number; exams: number; practicals: number; week12: number; lastActivityAt: string | null };
+    const out: Record<string, Activity> = {};
+    for (const id of userIds) out[id] = { lessons: 0, quizzes: 0, exams: 0, practicals: 0, week12: 0, lastActivityAt: null };
+    const add = (rows: { userId: string; n: number; last: string | null }[], key: keyof Omit<Activity, "lastActivityAt">) => {
+      for (const r of rows) {
+        const a = out[r.userId];
+        if (!a) continue;
+        a[key] = Number(r.n) || 0;
+        const last = r.last ? new Date(r.last as any) : null;
+        if (last && !isNaN(last.getTime()) && (!a.lastActivityAt || last > new Date(a.lastActivityAt))) a.lastActivityAt = last.toISOString();
+      }
+    };
+    add(lessonRows, "lessons");
+    add(quizRows, "quizzes");
+    add(examRows, "exams");
+    add(practicalRows, "practicals");
+    add(week12Rows, "week12");
+    return res.json({ activity: out });
+  } catch (err) {
+    console.error("[lms] POST /progress/cohort-activity error:", err);
+    return res.status(500).json({ error: "Failed to load cohort activity" });
+  }
+});
+
 // GET /lms/progress/user/:userId/summary — Authoritative user learning & attendance summary
 progressRouter.get("/user/:userId/summary", async (req: Request, res: Response) => {
   try {

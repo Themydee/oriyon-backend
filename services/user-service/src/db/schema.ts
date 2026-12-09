@@ -80,6 +80,29 @@ export const cohortMembers = pgTable("cohort_members", {
   userCohortUnique: uniqueIndex("idx_cohort_members_user_cohort").on(table.userId, table.cohortId),
 }));
 
+// Cohort releases (migration 0016, routes/cohortReview.ts): an admin lets a
+// member of a closed cohort who took no part be interviewed for a later one.
+// The release ends their membership of that cohort (the cohort_members row is
+// removed so the portal stops showing it; its enrolment date is kept here) and
+// the cohort rules stop counting that cohort against them. Never deleted.
+export const cohortReleases = pgTable("cohort_releases", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  userId: uuid("user_id").notNull(),
+  fromCohortId: uuid("from_cohort_id").notNull(),
+  reason: text("reason").notNull(),
+  membershipEnrolledAt: timestamp("membership_enrolled_at"),
+  releasedById: varchar("released_by_id", { length: 100 }),
+  releasedByEmail: varchar("released_by_email", { length: 255 }),
+  // What happened to their application (applications-service): reset |
+  // already_open | no_application | failed. Updated when retried.
+  applicationResult: varchar("application_result", { length: 30 }),
+  applicationId: uuid("application_id"),
+  applicationCheckedAt: timestamp("application_checked_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+}, (table) => ({
+  userCohortUnique: uniqueIndex("idx_cohort_releases_user_cohort").on(table.userId, table.fromCohortId),
+}));
+
 export const groups = pgTable("groups", {
   id: uuid("id").primaryKey().defaultRandom(),
 

@@ -1,6 +1,6 @@
-import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import { db } from "../index";
-import { users, cohorts, cohortMembers } from "../db/schema";
+import { users, cohorts, cohortMembers, cohortReleases } from "../db/schema";
 import { internalHeaders } from "../middleware/internalAuth";
 
 // Cohort rules for approvals. Shared by POST /users/cohort-eligibility (checked
@@ -74,7 +74,8 @@ export function identityHeadersFrom(req: { headers: Record<string, unknown> }): 
   return out;
 }
 
-// People from an earlier cohort (finished or not) may not join a new one.
+// People from an earlier cohort (finished or not) may not join a new one,
+// unless an admin released them from that cohort (cohort_releases).
 // Returns that earlier cohort if this email belongs to someone who is, or ever
 // was, in a cohort other than the target — from cohort_members or LMS records.
 export async function findPreviousCohort(
@@ -99,14 +100,21 @@ export async function findPreviousCohortForUser(
 ): Promise<CohortRef | null> {
   const user = { id: userId };
 
+  // Cohorts this person was released from don't count against them.
+  const released = (
+    await db.select({ id: cohortReleases.fromCohortId }).from(cohortReleases).where(eq(cohortReleases.userId, user.id))
+  ).map((r) => r.id);
+
   const [membership] = await db
     .select({ id: cohorts.id, name: cohorts.name })
     .from(cohortMembers)
     .innerJoin(cohorts, eq(cohorts.id, cohortMembers.cohortId))
     .where(
-      targetCohortId
-        ? and(eq(cohortMembers.userId, user.id), ne(cohortMembers.cohortId, targetCohortId))
-        : eq(cohortMembers.userId, user.id),
+      and(
+        eq(cohortMembers.userId, user.id),
+        targetCohortId ? ne(cohortMembers.cohortId, targetCohortId) : undefined,
+        released.length ? notInArray(cohortMembers.cohortId, released) : undefined,
+      ),
     )
     .limit(1);
   if (membership) return membership;
@@ -120,7 +128,7 @@ export async function findPreviousCohortForUser(
     return null;
   }
 
-  const earlier = lmsCohortIds.filter((id) => id !== targetCohortId);
+  const earlier = lmsCohortIds.filter((id) => id !== targetCohortId && !released.includes(id));
   if (earlier.length === 0) return null;
 
   const named = await db

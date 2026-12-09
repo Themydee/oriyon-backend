@@ -5,7 +5,7 @@
 // change is a single update, so a change is never saved without its record.
 //
 //   action   created | status_change | reverted | deleted
-//   source   submit | admin | rescue | auto_shortlist | system
+//   source   submit | admin | rescue | auto_shortlist | system | cohort_release
 //   actor    the signed-in user from the gateway headers; null for automatic changes
 
 import { Request } from "express";
@@ -13,7 +13,7 @@ import { db } from "../index";
 import { applicationStatusLog } from "../db/schema";
 
 export type StatusLogAction = "created" | "status_change" | "reverted" | "deleted";
-export type StatusLogSource = "submit" | "admin" | "rescue" | "auto_shortlist" | "system";
+export type StatusLogSource = "submit" | "admin" | "rescue" | "auto_shortlist" | "system" | "cohort_release";
 
 export interface StatusLogEntry {
   applicationId: string;
