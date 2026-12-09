@@ -1,28 +1,94 @@
 {
-  "version": "draft-2026-12-07",
-  "confirmed": false,
-  "_comment": "PLACEHOLDERS (P1-P8) until Oriyon confirms. While confirmed is false the server stores no suggested outcome and the form hides it. Any change here must also change version.",
-  "scale": { "min": 1, "max": 5 },
+  "version": "2026-12-07",
+  "confirmed": true,
+  "_comment": "From the EEWYLA Applicant Verification Call Script (7 Dec 2026). The script calls the weights and thresholds a starting proposal to review after the first 50 calls. Any change here must also change version; each recorded call keeps the version it was scored with.",
   "criteria": [
-    { "id": "criterion_1", "label": "Criterion 1 (to be named by Oriyon)", "guidance": "Placeholder: what a good and a poor score looks like.", "weight": 1 },
-    { "id": "criterion_2", "label": "Criterion 2 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
-    { "id": "criterion_3", "label": "Criterion 3 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
-    { "id": "criterion_4", "label": "Criterion 4 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
-    { "id": "criterion_5", "label": "Criterion 5 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 },
-    { "id": "criterion_6", "label": "Criterion 6 (to be named by Oriyon)", "guidance": "Placeholder.", "weight": 1 }
+    {
+      "id": "travel",
+      "label": "Attendance and travel",
+      "section": "E",
+      "maxPoints": 25,
+      "full": "Named route, knows the cost, a named person or income covers it for the full programme",
+      "half": "Plan exists but cost unclear or relies on \"God will provide\"",
+      "zero": "No plan, or says they expect the programme to pay"
+    },
+    {
+      "id": "truth",
+      "label": "Truth and identity",
+      "section": "B",
+      "maxPoints": 20,
+      "full": "All details match form and ID without prompting",
+      "half": "Small slips they correct themselves",
+      "zero": "Details contradict form or ID"
+    },
+    {
+      "id": "english",
+      "label": "English",
+      "section": "C (whole call)",
+      "maxPoints": 15,
+      "full": "Understands and answers open questions fully",
+      "half": "Understands with repetition; short answers",
+      "zero": "Cannot follow the call in English"
+    },
+    {
+      "id": "digital",
+      "label": "Digital literacy",
+      "section": "D",
+      "maxPoints": 15,
+      "full": "Own smartphone and data; phone test done unaided",
+      "half": "Shared phone or needed help with the test",
+      "zero": "No phone access or could not do the test"
+    },
+    {
+      "id": "fit",
+      "label": "Target-audience fit",
+      "section": "F, age, gender",
+      "maxPoints": 15,
+      "full": "Woman or youth, keeps small ruminants or studies a relevant field, lives in a target state",
+      "half": "Partly fits (e.g. interest but no animals yet)",
+      "zero": "Outside the target group"
+    },
+    {
+      "id": "motivation",
+      "label": "Motivation and commitment",
+      "section": "G, H",
+      "maxPoints": 10,
+      "full": "Specific plan for after training; has finished past programmes",
+      "half": "General interest, vague plan",
+      "zero": "Only interested in loans or certificates"
+    }
   ],
-  "thresholds": { "recommend": 22, "waitlist": 15 },
+  "bands": [
+    { "min": 70, "suggest": "recommend", "alsoAccept": [] },
+    { "min": 55, "suggest": "waitlist", "alsoAccept": ["conditional"] },
+    { "min": 0, "suggest": "decline", "alsoAccept": [] }
+  ],
+  "minimums": [
+    { "criterion": "travel", "min": 10, "blocks": "recommend" }
+  ],
   "redFlags": [
-    { "id": "id_mismatch", "label": "ID doesn't match the person (placeholder)", "forces": "escalate" },
-    { "id": "proxy_answer", "label": "Someone else answered for the applicant (placeholder)", "forces": "escalate" },
-    { "id": "not_in_state", "label": "Not living in the stated state (placeholder)", "forces": "escalate" }
+    { "id": "third_party", "label": "Someone else answering (relative or agent)", "record": "\"Third party answering\" and who", "forces": "escalate" },
+    { "id": "mismatch", "label": "Mismatch with form or ID (name, age, state or LGA)", "record": "Which detail, both versions", "forces": "escalate" },
+    { "id": "money_paid", "label": "Money paid to apply or to \"secure\" a place", "record": "Who asked, how much, how paid (never bank details)", "forces": "escalate" },
+    { "id": "duplicate", "label": "Duplicate (same phone, email or ID as another applicant)", "record": "The other application's reference", "forces": "escalate" },
+    { "id": "no_intention", "label": "No intention to attend (only wants loan, stipend or certificate)", "record": "Their words, briefly", "forces": "escalate" },
+    { "id": "safeguarding", "label": "Safeguarding (under 18, or signs someone is forcing them)", "record": "Only \"Safeguarding flag\"; no further detail", "forces": "escalate" }
   ],
   "outcomes": [
     { "id": "recommend", "label": "Recommend" },
     { "id": "waitlist", "label": "Waitlist" },
+    { "id": "conditional", "label": "Conditional", "reasonLabel": "What is the condition? (e.g. confirm sponsor for transport by a date)" },
     { "id": "decline", "label": "Decline" },
-    { "id": "escalate", "label": "Escalate" }
+    { "id": "escalate", "label": "Escalate to Team Lead" },
+    { "id": "withdrawn", "label": "Withdrawn (no consent)", "noScores": true }
   ],
+  "digitalTaskResults": [
+    { "id": "unaided", "label": "Did it alone" },
+    { "id": "with_help", "label": "Needed help" },
+    { "id": "could_not", "label": "Could not do it" },
+    { "id": "not_done", "label": "Test not done" }
+  ],
+  "maxFareNgn": 500000,
   "channels": [
     { "id": "phone", "label": "Phone call" },
     { "id": "whatsapp", "label": "WhatsApp call" },

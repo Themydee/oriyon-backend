@@ -1,0 +1,7 @@
+{
+  "version": "2026-12-09",
+  "_comment": "Call bookings for the Applicant Verification Team (routes/verification.ts). One live booking per applicant; only the verifier who booked (or an admin) may record calls while it is live. A booking ends when that verifier records a call that reached the applicant (or they refused), when it is cancelled, or lapseHoursAfterSlot after the booked time. Changing anything here needs a service restart.",
+  "lapseHoursAfterSlot": 24,
+  "maxDaysAhead": 14,
+  "allowPastMinutes": 60
+}

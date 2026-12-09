@@ -28,6 +28,7 @@ import idDocumentsRouter from "./routes/idDocuments";
 import applicationExportRouter from "./routes/applicationExport";
 import verificationRouter from "./routes/verification";
 import referralsRouter from "./routes/referrals";
+import phoneTestRouter from "./routes/phoneTest";
 import { deleteUnattachedIdDocuments } from "./services/idDocuments";
 import { requireInternalSecret } from "./middleware/internalAuth";
 import { registerHealthCheck, installCrashHandlers } from "./health";
@@ -62,6 +63,8 @@ app.use("/applications", applicationExportRouter);
 app.use("/api/applications", applicationExportRouter);
 // Referral link opens and a verifier's own numbers (before the main router,
 // whose /:id routes would otherwise see "referrals" as an id).
+app.use("/applications", phoneTestRouter);
+app.use("/api/applications", phoneTestRouter);
 app.use("/applications", referralsRouter);
 app.use("/api/applications", referralsRouter);
 app.use("/applications", applicationsRouter);
@@ -216,6 +219,52 @@ export async function ensureDbColumnsExist() {
         created_at TIMESTAMP NOT NULL DEFAULT now()
       );
       CREATE INDEX IF NOT EXISTS idx_referral_clicks_code_created ON referral_clicks (code, created_at);
+
+      -- Verification scorecard extras and live phone tests (utils/phoneTest.ts). See migration 0026.
+      ALTER TABLE application_verifications ADD COLUMN IF NOT EXISTS fare_ngn INTEGER;
+      ALTER TABLE application_verifications ADD COLUMN IF NOT EXISTS digital_task VARCHAR(20);
+      ALTER TABLE application_verifications ADD COLUMN IF NOT EXISTS phone_test_id UUID;
+      CREATE TABLE IF NOT EXISTS verification_phone_tests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID NOT NULL,
+        started_by_id VARCHAR(100),
+        started_by_email VARCHAR(255),
+        code VARCHAR(10) NOT NULL,
+        word VARCHAR(30) NOT NULL,
+        open_token_hash VARCHAR(64),
+        answers JSONB,
+        created_at TIMESTAMP NOT NULL DEFAULT now(),
+        expires_at TIMESTAMP NOT NULL,
+        opened_at TIMESTAMP,
+        submitted_at TIMESTAMP,
+        cancelled_at TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_verification_phone_tests_code ON verification_phone_tests (code, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_verification_phone_tests_app_created ON verification_phone_tests (application_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_verification_phone_tests_token ON verification_phone_tests (open_token_hash);
+
+      -- Call bookings for the verification team (utils/verificationBooking.ts). See migration 0027.
+      CREATE TABLE IF NOT EXISTS verification_bookings (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID NOT NULL,
+        verifier_id VARCHAR(100) NOT NULL,
+        verifier_email VARCHAR(255),
+        verifier_first_name VARCHAR(100),
+        slot_at TIMESTAMP NOT NULL,
+        note TEXT,
+        created_by_id VARCHAR(100),
+        created_by_email VARCHAR(255),
+        created_at TIMESTAMP NOT NULL DEFAULT now(),
+        replaces_id UUID,
+        ended_at TIMESTAMP,
+        end_reason VARCHAR(20),
+        ended_by_id VARCHAR(100),
+        ended_by_email VARCHAR(255),
+        cancel_reason TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_verification_bookings_live ON verification_bookings (application_id) WHERE ended_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_verification_bookings_verifier_slot ON verification_bookings (verifier_id, slot_at);
+      CREATE INDEX IF NOT EXISTS idx_verification_bookings_app_created ON verification_bookings (application_id, created_at);
 
       -- EEWYLA Referee Verification System
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS referee_declaration_confirmed BOOLEAN DEFAULT false;
