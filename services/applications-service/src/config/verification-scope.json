@@ -1,0 +1,10 @@
+{
+  "version": "2026-12-09",
+  "_comment": "Which applicants the Applicant Verification Team sees (routes/verification.ts). Verifiers see applicants in their own state with one of verifierStatuses, except anyone whose application is in an excluded cohort or whose email belongs to a member of one (from user-service). Admins are not limited by this file. Changing anything here needs a service restart.",
+  "verifierStatuses": ["pending", "shortlisted", "approved"],
+  "defaultVerifierStatus": "shortlisted",
+  "excludedCohorts": [
+    { "id": "e24453ae-6694-48fa-9dd6-82c6c8e5bb49", "name": "COHORT 1" }
+  ],
+  "memberListCacheMinutes": 10
+}

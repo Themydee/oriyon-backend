@@ -1106,6 +1106,34 @@ userRouter.post("/cohort-eligibility", async (req: Request, res: Response) => {
   }
 });
 
+// POST /users/cohort-member-emails   { cohortIds: uuid[] }  -> { emails: string[] }
+// Service-to-service: applications-service uses it to leave Cohort 1 members
+// out of the verifiers' applicant lists. Not exposed through the gateway.
+// Lower-cased emails only, for admins, sub-admins and applicant verifiers.
+const COHORT_EMAIL_ROLES = ["admin", "sub_admin", "applicant_verifier"];
+const cohortEmailsSchema = z.object({ cohortIds: z.array(z.string().uuid()).min(1).max(10) });
+
+userRouter.post("/cohort-member-emails", async (req: Request, res: Response) => {
+  const caller = getCaller(req);
+  if (!caller.role || !COHORT_EMAIL_ROLES.includes(caller.role)) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  const parsed = cohortEmailsSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "cohortIds must list 1 to 10 cohort ids." });
+  try {
+    const rows = await db
+      .selectDistinct({ email: sql<string>`LOWER(TRIM(${users.email}))` })
+      .from(cohortMembers)
+      .innerJoin(users, eq(users.id, cohortMembers.userId))
+      .where(inArray(cohortMembers.cohortId, parsed.data.cohortIds));
+    res.set("Cache-Control", "no-store");
+    return res.json({ emails: rows.map((r) => r.email).filter(Boolean) });
+  } catch (err) {
+    console.error("POST /users/cohort-member-emails error:", err);
+    return res.status(500).json({ error: "Failed to load cohort members" });
+  }
+});
+
 userRouter.post("/bulk-email", async (req: Request, res: Response) => {
   const schema = z.object({
     subject: z.string().min(1, "Subject is required"),

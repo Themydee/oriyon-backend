@@ -19,7 +19,12 @@
 // The gateway allows only those two roles; the role and scope are checked here
 // again on every request.
 //
-//   applicant_verifier  sees SHORTLISTED applicants in their own state only.
+//   applicant_verifier  sees applicants in their own state whose status is in
+//                       config/verification-scope.json (pending, shortlisted,
+//                       approved), except anyone from Cohort 1 (application in
+//                       that cohort, or email of a Cohort 1 member account;
+//                       utils/verificationScope.ts). The list may narrow to one
+//                       of those statuses with ?status= (default shortlisted).
 //                       The state comes from their account (token), never from
 //                       the request. No state, or an unknown one: 403.
 //   admin               may pick ?state= and ?status= (list default: shortlisted;
@@ -36,10 +41,11 @@
 // if that fails, nothing is sent. Recorded calls carry the verifier's id.
 
 import { Router, Request, Response } from "express";
-import { and, asc, count, eq, sql, SQL } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNull, notInArray, or, sql, SQL } from "drizzle-orm";
 import { db } from "../index";
 import { applications } from "../db/schema";
 import { normalizeState } from "../utils/state";
+import { EXCLUDED_COHORT_IDS, SCOPE, excludedMemberEmails } from "../utils/verificationScope";
 import { parseJsonArray } from "../utils/shortlistRules";
 import { RUBRIC, publicRubric, validateAttempt } from "../utils/verificationRubric";
 import { PHONE_TEST, PhoneTestAnswers, compareAnswers, newCode, randomWord } from "../utils/phoneTest";
@@ -132,11 +138,23 @@ const detailSelection = {
 };
 
 type Access =
-  | { ok: true; role: string; userId: string | null; state: string | null; status: Status | "all" }
+  | {
+      ok: true;
+      role: string;
+      userId: string | null;
+      state: string | null;
+      // What the list shows: one status or "all" (for verifiers, all their statuses).
+      status: Status | "all";
+      // The statuses this request may touch; null = any.
+      statuses: Status[] | null;
+      // Verifiers only: Cohort 1 member emails to leave out; null = no cohort filter.
+      excludedEmails: string[] | null;
+    }
   | { ok: false; httpStatus: number; error: string };
 
-// Works out what this caller may see. Fails closed.
-function resolveAccess(req: Request, adminDefaultStatus: Status | "all"): Access {
+// Works out what this caller may see. Fails closed. Only the list route
+// passes { list: true }, which lets a verifier narrow to one status.
+async function resolveAccess(req: Request, adminDefaultStatus: Status | "all", opts: { list?: boolean } = {}): Promise<Access> {
   const role = String(req.headers["x-user-role"] || "").toLowerCase();
   const userId = (req.headers["x-user-id"] as string | undefined) || null;
 
@@ -145,7 +163,22 @@ function resolveAccess(req: Request, adminDefaultStatus: Status | "all"): Access
     if (!state) {
       return { ok: false, httpStatus: 403, error: "No state is assigned to your account. Please ask an admin to assign one." };
     }
-    return { ok: true, role, userId, state, status: "shortlisted" };
+    const allowed = SCOPE.verifierStatuses as Status[];
+    let status: Status | "all" = "all";
+    let statuses: Status[] = allowed;
+    if (opts.list) {
+      const raw = String(req.query.status || SCOPE.defaultVerifierStatus).trim();
+      if (raw !== "all" && !allowed.includes(raw as Status)) {
+        return { ok: false, httpStatus: 400, error: `status must be "all" or one of: ${allowed.join(", ")}.` };
+      }
+      status = raw as Status | "all";
+      statuses = raw === "all" ? allowed : [raw as Status];
+    }
+    const excludedEmails = await excludedMemberEmails(req);
+    if (!excludedEmails) {
+      return { ok: false, httpStatus: 503, error: "The applicant list can't be loaded right now. Please try again in a few minutes." };
+    }
+    return { ok: true, role, userId, state, status, statuses, excludedEmails };
   }
 
   if (role === "admin") {
@@ -159,7 +192,12 @@ function resolveAccess(req: Request, adminDefaultStatus: Status | "all"): Access
     if (rawStatus !== "all" && !STATUSES.includes(rawStatus as Status)) {
       return { ok: false, httpStatus: 400, error: `status must be "all" or one of: ${STATUSES.join(", ")}.` };
     }
-    return { ok: true, role, userId, state, status: rawStatus as Status | "all" };
+    return {
+      ok: true, role, userId, state,
+      status: rawStatus as Status | "all",
+      statuses: rawStatus === "all" ? null : [rawStatus as Status],
+      excludedEmails: null,
+    };
   }
 
   return { ok: false, httpStatus: 403, error: "Access denied." };
@@ -167,8 +205,17 @@ function resolveAccess(req: Request, adminDefaultStatus: Status | "all"): Access
 
 function scopeConditions(access: Extract<Access, { ok: true }>): SQL[] {
   const conditions: SQL[] = [eq(applications.isDeleted, false)];
-  if (access.status !== "all") conditions.push(eq(applications.status, access.status));
+  if (access.statuses) conditions.push(inArray(applications.status, access.statuses));
   if (access.state) conditions.push(eq(applications.state, access.state));
+  // Verifiers: nobody from an excluded cohort (Cohort 1).
+  if (access.excludedEmails) {
+    if (EXCLUDED_COHORT_IDS.length) {
+      conditions.push(or(isNull(applications.cohortId), notInArray(applications.cohortId, EXCLUDED_COHORT_IDS))!);
+    }
+    if (access.excludedEmails.length) {
+      conditions.push(notInArray(sql`LOWER(TRIM(${applications.email}))`, access.excludedEmails));
+    }
+  }
   return conditions;
 }
 
@@ -191,14 +238,14 @@ function likePattern(text: string): string {
   return `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
-router.get("/rubric", (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+router.get("/rubric", async (req: Request, res: Response) => {
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
   return res.json(publicRubric());
 });
 
 router.get("/applications", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "shortlisted");
+  const access = await resolveAccess(req, "shortlisted", { list: true });
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
 
   const page = Math.max(1, parseInt(String(req.query.page || 1), 10) || 1);
@@ -261,6 +308,8 @@ router.get("/applications", async (req: Request, res: Response) => {
       limit: PAGE_SIZE,
       totalPages: Math.max(1, Math.ceil(Number(total || 0) / PAGE_SIZE)),
       scope: { state: access.state, status: access.status },
+      // The status choices this person has on the list.
+      statusChoices: access.role === "admin" ? ["all", ...STATUSES] : ["all", ...SCOPE.verifierStatuses],
       // Only admins may pick another state or status; the page shows the picker from this.
       canChooseScope: access.role === "admin",
     });
@@ -271,7 +320,7 @@ router.get("/applications", async (req: Request, res: Response) => {
 });
 
 router.get("/applications/:id", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
 
   const notFound = () => res.status(404).json({ error: "Applicant not found." });
@@ -409,7 +458,7 @@ async function bookedByOther(access: Extract<Access, { ok: true }>, id: string):
 }
 
 router.get("/applications/:id/attempts", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
 
   const notFound = () => res.status(404).json({ error: "Applicant not found." });
@@ -441,7 +490,7 @@ router.get("/applications/:id/attempts", async (req: Request, res: Response) => 
 });
 
 router.post("/applications/:id/attempts", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
   if (!access.userId) return res.status(403).json({ error: "Access denied." });
 
@@ -596,7 +645,7 @@ async function latestPhoneTest(id: string) {
 }
 
 router.post("/applications/:id/phone-test", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
   if (!access.userId) return res.status(403).json({ error: "Access denied." });
 
@@ -653,7 +702,7 @@ router.post("/applications/:id/phone-test", async (req: Request, res: Response) 
 // Polled by the call form every few seconds while a test is live, so reads
 // are not written to the access log (starting a test is).
 router.get("/applications/:id/phone-test", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
 
   const notFound = () => res.status(404).json({ error: "Applicant not found." });
@@ -676,7 +725,7 @@ router.get("/applications/:id/phone-test", async (req: Request, res: Response) =
 // Book a call time, or move an existing booking (the booker or an admin; the
 // booking stays with the verifier who made it).
 router.post("/applications/:id/booking", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
   if (!access.userId) return res.status(403).json({ error: "Access denied." });
 
@@ -755,7 +804,7 @@ router.post("/applications/:id/booking", async (req: Request, res: Response) => 
 });
 
 router.post("/applications/:id/booking/cancel", async (req: Request, res: Response) => {
-  const access = resolveAccess(req, "all");
+  const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
   if (!access.userId) return res.status(403).json({ error: "Access denied." });
 

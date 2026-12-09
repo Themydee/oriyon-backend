@@ -12,6 +12,7 @@ import idDocumentRouter from "./routes/id-document";
 import { ticketsRouter } from "./routes/tickets";
 import { chatRouter } from "./routes/chat";
 import { closingCeremonyRouter } from "./routes/closingCeremony";
+import cohortReviewRouter from "./routes/cohortReview";
 import { users, cohorts, cohortMembers, groupMembers } from "./db/schema";
 import { eq, and, sql } from "drizzle-orm";
 import { requireInternalSecret } from "./middleware/internalAuth";
@@ -66,6 +67,8 @@ app.use("/support-chat", chatRouter);
 app.use("/api/support-chat", chatRouter);
 app.use("/closing-ceremony", closingCeremonyRouter);
 app.use("/api/closing-ceremony", closingCeremonyRouter);
+app.use("/cohort-review", cohortReviewRouter);
+app.use("/api/cohort-review", cohortReviewRouter);
 
 // ─────────────────────────────────────────────
 // RABBITMQ CONSUMERS
@@ -370,6 +373,9 @@ async function bootstrap() {
     // Personal referral codes (same as migration 0015; safe to repeat)
     await queryClient`ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64);`;
     await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS users_referral_code_unique ON users (referral_code);`;
+    // Cohort releases (same as migration 0016; safe to repeat)
+    await queryClient`CREATE TABLE IF NOT EXISTS cohort_releases (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL, from_cohort_id UUID NOT NULL, reason TEXT NOT NULL, membership_enrolled_at TIMESTAMP, released_by_id VARCHAR(100), released_by_email VARCHAR(255), application_result VARCHAR(30), application_id UUID, application_checked_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT now());`;
+    await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS idx_cohort_releases_user_cohort ON cohort_releases (user_id, from_cohort_id);`;
     await queryClient`UPDATE cohorts SET status = 'closed', is_active = false WHERE LOWER(name) LIKE '%cohort 1%' AND status != 'closed';`;
     await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS idx_cohort_members_user_cohort ON cohort_members (user_id, cohort_id);`;
 

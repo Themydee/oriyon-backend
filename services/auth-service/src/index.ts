@@ -9,6 +9,7 @@ import { connectRabbitMQ, subscribeToEvent } from "./rabbitmq";
 import authRouter from "./routes/auth";
 import mfaRouter from "./routes/mfa";
 import staffActivityRouter from "./routes/staffActivity";
+import lastSignInsRouter from "./routes/lastSignIns";
 import { handleUserCreated } from "./listeners/userCreated.listener";
 import { handleUserDeactivated } from "./listeners/userDeactivated.listener";
 import { handleUserUpdated } from "./listeners/userUpdated.listener";
@@ -92,6 +93,9 @@ app.use("/api/auth", mfaRouter);
 // Staff sign-in activity (admin only, read-only)
 app.use("/auth", staffActivityRouter);
 app.use("/api/auth", staffActivityRouter);
+// Last sign-in times for other services (internal, admin only, read-only)
+app.use("/auth", lastSignInsRouter);
+app.use("/api/auth", lastSignInsRouter);
 
 // ─────────────────────────────────────────────
 // START

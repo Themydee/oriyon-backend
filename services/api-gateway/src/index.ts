@@ -1431,6 +1431,24 @@ app.delete(
 // /id-document) must come BEFORE /:id so Express
 // does not swallow "id-document" as a user ID.
 // ─────────────────────────────────────────────
+// Cohort review (admin only): members of a closed cohort with their LMS
+// activity, and releasing those who took no part for an interview for the
+// open cohort. user-service checks the role and the rules again.
+app.get(
+  "/api/cohort-review",
+  authenticate,
+  requireRole("admin"),
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
+app.post(
+  "/api/cohort-review/releases",
+  authenticate,
+  requireRole("admin"),
+  bulkActionLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS, target: USER_SERVICE_URL, changeOrigin: true }),
+);
 app.get(
   "/api/users",
   authenticate,
