@@ -19,6 +19,7 @@ import { and, count, eq, isNull, or, lt, sql } from "drizzle-orm";
 import { db } from "../index";
 import { authUsers, mfaChallenges, mfaRecoveryCodes, refreshTokens } from "../db/schema";
 import { completeSignIn, recordLoginEvent } from "./auth";
+import { sessionResponse } from "../utils/sessionCookies";
 import { hashToken } from "../utils/tokens";
 import {
   MFA_CONFIGURED,
@@ -232,7 +233,7 @@ router.post("/mfa/setup/confirm", async (req: Request, res: Response) => {
     await recordLoginEvent(req, "mfa_setup", true, "ok", user);
     const session = await completeSignIn(req, user, true);
     res.set("Cache-Control", "no-store");
-    return res.json({ ...session, recoveryCodes });
+    return res.json(sessionResponse(req, res, { ...session, recoveryCodes }));
   } catch (err) {
     console.error("[auth][mfa] setup/confirm error:", err);
     return res.status(500).json({ error: "Internal server error" });
@@ -319,7 +320,7 @@ router.post("/mfa/verify", async (req: Request, res: Response) => {
       .where(and(eq(mfaRecoveryCodes.userId, user.id), isNull(mfaRecoveryCodes.usedAt)));
 
     res.set("Cache-Control", "no-store");
-    return res.json({ ...session, recoveryCodesRemaining: Number(remaining?.n ?? 0) });
+    return res.json(sessionResponse(req, res, { ...session, recoveryCodesRemaining: Number(remaining?.n ?? 0) }));
   } catch (err) {
     console.error("[auth][mfa] verify error:", err);
     return res.status(500).json({ error: "Internal server error" });

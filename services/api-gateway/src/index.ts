@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
+import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import morgan from "morgan";
 import rateLimit from "express-rate-limit";
@@ -10,6 +11,7 @@ import { swaggerSpec } from "./swagger";
 import { authenticate, enforceMfa, optionalAuthenticate, requireRole, requireSelfOrRole } from "./middleware/auth";
 import { requestMetrics, monitoringRouter } from "./monitoring";
 import { resolveClientIp, isInternalAddress } from "./clientIp";
+import { sessionCookieBridge } from "./middleware/sessionCookie";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -90,10 +92,16 @@ app.use(
       "x-user-email",
       "x-user-role",
       "x-refresh-token",
+      "X-Session-Mode",
       "_rsc",
     ],
   }),
 );
+// Website sessions arrive as httpOnly cookies: check the origin of requests
+// that change data, then hand the access cookie on as an Authorization header
+// (middleware/sessionCookie.ts). Must run before every route.
+app.use(cookieParser());
+app.use(sessionCookieBridge((origin) => allowedOrigins.has(origin)));
 // Access log without personal data: emails and token values in URLs are masked
 // (e.g. /api/auth/admin/setup-token/:email, ?search=, ?token=).
 morgan.token("safe-url", (req: Request) =>
