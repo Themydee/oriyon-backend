@@ -23,7 +23,6 @@
 import { sql, SQL } from "drizzle-orm";
 import { z } from "zod";
 import configFile from "../config/verification-booking.json";
-import { applications } from "../db/schema";
 import { isoUtc } from "./verificationStatus";
 
 const configSchema = z.object({
@@ -42,18 +41,26 @@ export const BOOKING = (() => {
 // SQL condition: booking row (alias b) is live.
 export const liveBooking = sql`b.ended_at IS NULL AND b.slot_at > (now() AT TIME ZONE 'UTC') - make_interval(hours => ${BOOKING.lapseHoursAfterSlot}::int)`;
 
+// The applicant row of the outer query, written out in full on purpose.
+// Drizzle (0.31) strips the table name from columns in the selected fields of
+// a single-table select, so ${applications.id} inside these subqueries became
+// just "id", which Postgres read as the BOOKING's id (b.id): the subqueries
+// never matched and every applicant looked unbooked. A raw reference can't be
+// rewritten. The list and detail queries select FROM "applications" with no alias.
+const APPLICATION_ID = sql.raw(`"applications"."id"`);
+
 // SQL condition: booking row (alias b) gives its verifier the applicant.
 export const holdsLock = sql`b.released_at IS NULL AND (b.end_reason = 'call_recorded' OR (${liveBooking}))`;
 
 const liveFor = (column: SQL) => sql`(
   SELECT ${column} FROM verification_bookings b
-  WHERE b.application_id = ${applications.id} AND ${liveBooking}
+  WHERE b.application_id = ${APPLICATION_ID} AND ${liveBooking}
   ORDER BY b.created_at DESC LIMIT 1)`;
 
 // The newest row that holds the lock decides who has the applicant.
 const lockFor = (column: SQL) => sql`(
   SELECT ${column} FROM verification_bookings b
-  WHERE b.application_id = ${applications.id} AND ${holdsLock}
+  WHERE b.application_id = ${APPLICATION_ID} AND ${holdsLock}
   ORDER BY b.created_at DESC LIMIT 1)`;
 
 // Columns added to the verifier list and detail. Turned into a "booking"
@@ -67,7 +74,7 @@ export const bookingColumns = {
   bookingNote: liveFor(sql`b.note`),
   bookingRebookCount: sql<number>`(
     SELECT count(*)::int FROM verification_bookings b
-    WHERE b.application_id = ${applications.id} AND b.end_reason = 'moved')`,
+    WHERE b.application_id = ${APPLICATION_ID} AND b.end_reason = 'moved')`,
   lockVerifierId: lockFor(sql`b.verifier_id`),
   lockVerifierEmail: lockFor(sql`b.verifier_email`),
   lockVerifierName: lockFor(sql`b.verifier_first_name`),
