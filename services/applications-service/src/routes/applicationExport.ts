@@ -169,7 +169,7 @@ router.get("/export", async (req: Request, res: Response) => {
   try {
     const inserted = rowsOf(await db.execute(sql`
       INSERT INTO application_export_log (exported_by, exported_by_email, exported_by_role, filters, columns)
-      VALUES (${userId}, ${userEmail}, ${role}, ${JSON.stringify(filters)}::jsonb, ${JSON.stringify(headers)}::jsonb)
+      VALUES (${userId}, ${userEmail}, ${role}, ${JSON.stringify(filters)}::text::jsonb, ${JSON.stringify(headers)}::text::jsonb)
       RETURNING id
     `));
     logId = inserted[0]?.id;

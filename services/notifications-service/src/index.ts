@@ -231,7 +231,7 @@ async function setupConsumers() {
         firstName,
         cohortName || "Cohort 1",
         groupName || "Group Unassigned",
-        location || "LAUTECH Ogbomoso",
+        location || "To be confirmed",
         timeRange || "9:00 AM – 5:00 PM",
         practicalDay,
         baseUrl

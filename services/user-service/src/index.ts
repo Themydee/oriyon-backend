@@ -376,6 +376,9 @@ async function bootstrap() {
     // Cohort releases (same as migration 0016; safe to repeat)
     await queryClient`CREATE TABLE IF NOT EXISTS cohort_releases (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL, from_cohort_id UUID NOT NULL, reason TEXT NOT NULL, membership_enrolled_at TIMESTAMP, released_by_id VARCHAR(100), released_by_email VARCHAR(255), application_result VARCHAR(30), application_id UUID, application_checked_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT now());`;
     await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS idx_cohort_releases_user_cohort ON cohort_releases (user_id, from_cohort_id);`;
+    // Practical group location (same as migration 0017; safe to repeat)
+    await queryClient`ALTER TABLE groups ADD COLUMN IF NOT EXISTS site_id VARCHAR(100);`;
+    await queryClient`CREATE INDEX IF NOT EXISTS idx_groups_cohort_site ON groups (cohort_id, site_id);`;
     await queryClient`UPDATE cohorts SET status = 'closed', is_active = false WHERE LOWER(name) LIKE '%cohort 1%' AND status != 'closed';`;
     await queryClient`CREATE UNIQUE INDEX IF NOT EXISTS idx_cohort_members_user_cohort ON cohort_members (user_id, cohort_id);`;
 

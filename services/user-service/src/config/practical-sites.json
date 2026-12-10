@@ -1,0 +1,10 @@
+{
+  "_comment": "Physical training locations and how many practical groups each one has per cohort. Site ids and names must match the frontend's lib/sitesData.ts (the ids stored in users.physical_site_id). groupCount 0 = trainees at that location are not placed in a group. Group names are '<name> – Group A', B, … Z, AA, AB, … (at most 702).",
+  "version": "2026-12-10",
+  "sites": [
+    { "id": "lautech-ogbomosho", "name": "LAUTECH Ogbomoso", "groupCount": 5 },
+    { "id": "lautech-iseyin", "name": "LAUTECH Iseyin", "groupCount": 0 },
+    { "id": "ui-ibadan", "name": "University of Ibadan", "groupCount": 5 },
+    { "id": "napri-shika", "name": "NAPRI Shika", "groupCount": 31 }
+  ]
+}

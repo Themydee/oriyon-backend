@@ -74,7 +74,7 @@ router.post("/phone-test/submit", async (req: Request, res: Response) => {
     // who opened the form in time.
     const [row] = rowsOf(await db.execute(sql`
       UPDATE verification_phone_tests
-      SET submitted_at = now(), answers = ${JSON.stringify(answers)}::jsonb
+      SET submitted_at = now(), answers = ${JSON.stringify(answers)}::text::jsonb
       WHERE open_token_hash = ${hashToken(b.token)}
         AND cancelled_at IS NULL AND submitted_at IS NULL
         AND expires_at + make_interval(mins => ${PHONE_TEST.submitGraceMinutes}::int) > now()

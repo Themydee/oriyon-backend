@@ -740,6 +740,18 @@ app.post(
     changeOrigin: true,
   }),
 );
+// Release an applicant from the verifier who has them (admin only).
+app.post(
+  "/api/verification/applications/:id/booking/release",
+  authenticate,
+  requireRole("admin"),
+  verificationLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
 // Bookings per verifier (admin only). Counts by email, no applicant data.
 app.get(
   "/api/verification/bookings/summary",
