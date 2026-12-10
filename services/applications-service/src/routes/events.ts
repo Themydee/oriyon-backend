@@ -22,6 +22,8 @@ export const KNOWN_EVENTS: Record<
     schedule: string;
     startDate: string;
     endDate: string;
+    // When registration stops (ISO time). Defaults to endDate.
+    registrationClosesAt?: string;
     fee: string;
     audience: string;
     description: string;
@@ -41,6 +43,13 @@ export const KNOWN_EVENTS: Record<
       "A transformative week-long agribusiness guest seminar series featuring distinguished livestock experts, market linkage partners, and commercial small-ruminant pioneers.",
   },
 };
+
+// Registration is open until registrationClosesAt (or endDate when unset).
+// A missing or unreadable date leaves registration open, as before.
+export function isRegistrationOpen(event: { endDate: string; registrationClosesAt?: string }, now = Date.now()): boolean {
+  const closesAt = Date.parse(event.registrationClosesAt ?? event.endDate);
+  return Number.isNaN(closesAt) || now < closesAt;
+}
 
 const registrationSchema = z.object({
   fullName: z
@@ -76,7 +85,7 @@ router.get("/:eventSlug", (req: Request, res: Response) => {
     return res.status(404).json({ error: "Event not found." });
   }
 
-  return res.json({ event });
+  return res.json({ event, registrationOpen: isRegistrationOpen(event) });
 });
 
 // ─────────────────────────────────────────────
@@ -89,6 +98,13 @@ router.post("/:eventSlug/registrations", async (req: Request, res: Response) => 
 
   if (!event) {
     return res.status(404).json({ error: "Event not found." });
+  }
+
+  if (!isRegistrationOpen(event)) {
+    return res.status(409).json({
+      error: `Registration for ${event.title} is closed.`,
+      code: "registration_closed",
+    });
   }
 
   const validation = registrationSchema.safeParse(req.body);
