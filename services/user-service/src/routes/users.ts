@@ -20,10 +20,8 @@ import {
   DEFAULT_PROXY_CAPACITY,
   TRACK_CAPS,
   TRACK_LABELS,
-  GROUP_LETTERS,
   trackFromRole,
   groupLetter,
-  groupNameForLetter,
   defaultPracticalDay,
   newSeatGroup,
   chooseSlot,
@@ -33,7 +31,28 @@ import {
   allocate,
   type SeatGroup,
   type SlotType,
+  type TrackKey,
 } from "../services/groupAllocation";
+import {
+  PRACTICAL_SITES,
+  siteById,
+  normaliseSiteId,
+  siteGroupName,
+  siteGroupCodes,
+  isConfiguredCode,
+  type PracticalSite,
+} from "../services/practicalSites";
+
+// A group's location: a configured site id, or null for "no location".
+const groupSiteIdField = z
+  .string()
+  .trim()
+  .nullable()
+  .optional()
+  .transform((v) => (v ? normaliseSiteId(v) : v === undefined ? undefined : null))
+  .refine((v) => v == null || !!siteById(v), {
+    message: `siteId must be one of: ${PRACTICAL_SITES.map((s) => s.id).join(", ")}`,
+  });
 
 // Current seat usage of one group (regular places by track, proxy places).
 async function loadSeatGroup(group: { id: string; traineeCapacity: number; proxyCapacity: number }): Promise<SeatGroup> {
@@ -2188,6 +2207,7 @@ cohortRouter.post("/:id/groups", async (req: Request, res: Response) => {
     name: z.string().min(1),
     description: z.string().optional(),
     practicalDay: z.string().optional().nullable(),
+    siteId: groupSiteIdField,
   });
 
   const parsed = schema.safeParse(req.body);
@@ -2210,6 +2230,7 @@ cohortRouter.patch("/:cohortId/groups/:groupId", async (req: Request, res: Respo
     name: z.string().min(1).optional(),
     description: z.string().optional().nullable(),
     practicalDay: z.string().optional().nullable(),
+    siteId: groupSiteIdField,
   });
 
   const parsed = schema.safeParse(req.body);
@@ -2353,12 +2374,15 @@ cohortRouter.post("/:cohortId/groups/:groupId/members", async (req: Request, res
     userId: z.string().uuid(),
     // Leave out to get a trainee place if the person's track has room, else a proxy place.
     slotType: z.enum(["trainee", "proxy"]).optional(),
+    // The group is at a different location from the person's training site;
+    // the admin has confirmed it (e.g. the trainee moved).
+    allowOtherSite: z.boolean().optional().default(false),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   const { cohortId, groupId } = req.params;
-  const { userId, slotType: requestedSlot } = parsed.data;
+  const { userId, slotType: requestedSlot, allowOtherSite } = parsed.data;
 
   try {
     // Group and capacity checks come before any enrolment, so a full group
@@ -2384,11 +2408,26 @@ cohortRouter.post("/:cohortId/groups/:groupId/members", async (req: Request, res
     }
 
     const [person] = await db
-      .select({ approvedRole: users.approvedRole })
+      .select({ approvedRole: users.approvedRole, physicalSiteId: users.physicalSiteId })
       .from(users)
       .where(eq(users.id, userId))
       .limit(1);
     if (!person) return res.status(404).json({ error: "User not found" });
+
+    // A group at a location only takes people training at that location,
+    // unless the admin confirms the exception.
+    if (group.siteId && normaliseSiteId(person.physicalSiteId) !== normaliseSiteId(group.siteId) && !allowOtherSite) {
+      const groupSite = siteById(group.siteId);
+      const personSite = siteById(person.physicalSiteId);
+      return res.status(409).json({
+        error: personSite
+          ? `This person trains at ${personSite.name}, but ${group.name} is at ${groupSite?.name || group.siteId}.`
+          : `This person has no training location recorded, and ${group.name} is at ${groupSite?.name || group.siteId}.`,
+        code: "wrong_site",
+        groupSiteId: group.siteId,
+        personSiteId: person.physicalSiteId || null,
+      });
+    }
 
     const track = trackFromRole(person.approvedRole);
     const seats = await loadSeatGroup(group);
@@ -2505,14 +2544,24 @@ cohortRouter.patch("/:cohortId/groups/:groupId/members/:userId", async (req: Req
 // POST /cohorts/:id/groups/auto-allocate
 // Body: { dryRun?: boolean = true, mode?: "keep" | "reset" = "keep", includeNotSetUp?: boolean = true }
 //
-// Makes sure Groups A–Z exist, then seats every trainee of the cohort who isn't
-// in a group yet, following the capacity and track rules in groupAllocation.ts.
+// Practical groups belong to a physical location. config/practical-sites.json
+// says how many groups each location has (e.g. LAUTECH Ogbomoso 5, University
+// of Ibadan 5, NAPRI Shika 31). This makes sure those groups exist, named
+// "<location> – Group A", B, … Z, AA, AB, …, then seats every trainee of the
+// cohort who isn't in a group yet into a group AT THEIR OWN training location
+// (users.physical_site_id), following the capacity and track rules in
+// groupAllocation.ts.
 //   keep  — people already in a group stay where they are (their practical
-//           day doesn't change); only unassigned trainees are placed.
-//   reset — memberships of Groups A–Z are cleared and everyone is re-seated.
+//           day doesn't change); only trainees without a group are placed.
+//   reset — memberships of the locations' groups are cleared and everyone is
+//           re-seated at their own location.
+// Groups with no location, and groups beyond a location's configured count,
+// are left untouched and their members aren't re-placed: admins give those
+// groups a location (or move people) by hand.
 // dryRun (the default) changes nothing and returns the same summary, so admins
 // can review it first. Nobody is dropped silently: anyone who can't be seated
-// is listed with the reason.
+// (no location, a location with no groups, or full groups) is listed with the
+// reason.
 cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Response) => {
   const parsed = z
     .object({
@@ -2533,38 +2582,48 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
     const [cohort] = await db.select().from(cohorts).where(eq(cohorts.id, cohortId)).limit(1);
     if (!cohort) return res.status(404).json({ error: "Cohort not found" });
 
-    // 1. Groups A–Z: existing ones by name, the rest to be created.
+    // 1. Each location's configured groups: existing ones matched by location
+    //    and code ("Group C" at that location), the rest to be created.
     const existingGroups = await db.select().from(groups).where(eq(groups.cohortId, cohortId));
-    const byLetter = new Map<string, (typeof existingGroups)[number]>();
+    const existingById = new Map(existingGroups.map((g) => [g.id, g]));
+    const existingByKey = new Map<string, (typeof existingGroups)[number]>();
     for (const g of existingGroups) {
-      const letter = groupLetter(g.name);
-      if (letter && !byLetter.has(letter)) byLetter.set(letter, g);
+      const site = siteById(g.siteId);
+      const code = groupLetter(g.name);
+      if (!site || !code || !isConfiguredCode(site, code)) continue;
+      const k = `${site.id}:${code}`;
+      if (!existingByKey.has(k)) existingByKey.set(k, g);
     }
 
     interface PlanGroup {
-      key: string; // real id, or "new:F" for a group that will be created
-      letter: string;
+      key: string; // real id, or "new:<site>:<code>" for a group that will be created
+      site: PracticalSite;
+      code: string;
       name: string;
       practicalDay: string;
       isNew: boolean;
       seats: SeatGroup;
-      sites: Record<string, number>;
+      sites: Record<string, number>; // members' own training locations (should be one)
     }
-    const planGroups: PlanGroup[] = GROUP_LETTERS.map((letter) => {
-      const g = byLetter.get(letter);
-      const key = g ? g.id : `new:${letter}`;
-      return {
-        key,
-        letter,
-        name: g ? g.name : groupNameForLetter(letter),
-        practicalDay: (g?.practicalDay && g.practicalDay !== "To be decided" ? g.practicalDay : null) || defaultPracticalDay(letter),
-        isNew: !g,
-        seats: newSeatGroup(key, g?.traineeCapacity ?? DEFAULT_TRAINEE_CAPACITY, g?.proxyCapacity ?? DEFAULT_PROXY_CAPACITY),
-        sites: {},
-      };
-    });
+    const planGroups: PlanGroup[] = [];
+    for (const site of PRACTICAL_SITES) {
+      for (const code of siteGroupCodes(site)) {
+        const g = existingByKey.get(`${site.id}:${code}`);
+        const key = g ? g.id : `new:${site.id}:${code}`;
+        planGroups.push({
+          key,
+          site,
+          code,
+          name: g ? g.name : siteGroupName(site, code),
+          practicalDay: (g?.practicalDay && g.practicalDay !== "To be decided" ? g.practicalDay : null) || defaultPracticalDay(code),
+          isNew: !g,
+          seats: newSeatGroup(key, g?.traineeCapacity ?? DEFAULT_TRAINEE_CAPACITY, g?.proxyCapacity ?? DEFAULT_PROXY_CAPACITY),
+          sites: {},
+        });
+      }
+    }
     const planByKey = new Map(planGroups.map((p) => [p.key, p]));
-    const azGroupIds = planGroups.filter((p) => !p.isNew).map((p) => p.key);
+    const plannedGroupIds = planGroups.filter((p) => !p.isNew).map((p) => p.key);
 
     // 2. Current members of every group in this cohort.
     const allGroupIds = existingGroups.map((g) => g.id);
@@ -2576,6 +2635,10 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
             slotType: groupMembers.slotType,
             approvedRole: users.approvedRole,
             physicalSiteId: users.physicalSiteId,
+            firstName: users.firstName,
+            lastName: users.lastName,
+            email: users.email,
+            isActive: users.isActive,
           })
           .from(groupMembers)
           .innerJoin(users, eq(users.id, groupMembers.userId))
@@ -2586,12 +2649,19 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
     const seatedUserIds = new Set<string>();
     const slotChanges: { userId: string; groupId: string; slotType: SlotType }[] = [];
     const overCapacity: { userId: string; groupId: string }[] = [];
+    // Kept members whose own training location differs from their group's.
+    const wrongLocation: { userId: string; groupId: string; personSiteId: string | null }[] = [];
+    // Members of groups with no location (counted once per person).
+    const inGroupsWithoutLocation = new Set<string>();
 
     for (const m of currentMembers) {
       const plan = planByKey.get(m.groupId);
       if (!plan) {
-        // A custom (non A–Z) group: untouched, and its members aren't re-placed.
+        // A group with no location, or beyond its location's configured
+        // count: untouched, and its members aren't re-placed.
         seatedUserIds.add(m.userId);
+        const g = existingById.get(m.groupId);
+        if (g && !siteById(g.siteId)) inGroupsWithoutLocation.add(m.userId);
         continue;
       }
       if (mode === "reset") continue; // cleared below; they'll be re-seated
@@ -2608,8 +2678,12 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
         // They stay where they are; admins see them listed.
         overCapacity.push({ userId: m.userId, groupId: m.groupId });
       }
-      const site = m.physicalSiteId || "unassigned";
-      plan.sites[site] = (plan.sites[site] || 0) + 1;
+      const ownSite = siteById(m.physicalSiteId);
+      if (ownSite?.id !== plan.site.id) {
+        wrongLocation.push({ userId: m.userId, groupId: m.groupId, personSiteId: m.physicalSiteId || null });
+      }
+      const siteKey = ownSite?.id || "unassigned";
+      plan.sites[siteKey] = (plan.sites[siteKey] || 0) + 1;
     }
 
     // 3. The cohort's trainees who still need a group.
@@ -2636,23 +2710,57 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
       .where(and(...traineeConditions));
 
     const traineeById = new Map(trainees.map((t) => [t.id, t]));
-    const toPlace = trainees
-      .filter((t) => !seatedUserIds.has(t.id))
-      .map((t) => ({ userId: t.id, track: trackFromRole(t.approvedRole) }));
+    const memberById = new Map(currentMembers.map((m) => [m.userId, m]));
 
-    // reset mode: people cleared from Groups A–Z who won't be re-seated
-    // (not a trainee of this cohort, or excluded by includeNotSetUp).
+    // Sort the people to place by their own location. Anyone who can't go to
+    // a location's groups is listed now with the reason.
+    const unplaced: { userId: string; track: TrackKey; reason: string }[] = [];
+    const toPlaceBySite = new Map<string, { userId: string; track: TrackKey }[]>();
+    let noLocationCount = 0;
+    for (const t of trainees) {
+      if (seatedUserIds.has(t.id)) continue;
+      const track = trackFromRole(t.approvedRole);
+      const site = siteById(t.physicalSiteId);
+      if (!site) {
+        noLocationCount += 1;
+        unplaced.push({
+          userId: t.id,
+          track,
+          reason: t.physicalSiteId?.trim()
+            ? `Their training location "${t.physicalSiteId}" is not one of the practical locations. Set a valid location, then run this again.`
+            : "No training location recorded. Set their location, then run this again.",
+        });
+        continue;
+      }
+      if (site.groupCount === 0) {
+        unplaced.push({ userId: t.id, track, reason: `${site.name} has no practical groups.` });
+        continue;
+      }
+      const list = toPlaceBySite.get(site.id) || [];
+      list.push({ userId: t.id, track });
+      toPlaceBySite.set(site.id, list);
+    }
+
+    // reset mode: people cleared from the locations' groups who won't be
+    // re-seated (not a trainee of this cohort, or excluded by includeNotSetUp).
     const droppedByReset =
       mode === "reset"
         ? [...new Set(currentMembers.filter((m) => planByKey.has(m.groupId) && !traineeById.has(m.userId) && !seatedUserIds.has(m.userId)).map((m) => m.userId))]
         : [];
 
-    // 4. Seat them.
-    const { placements, unplaced } = allocate(planGroups.map((p) => p.seats), toPlace);
-    for (const pl of placements) {
-      const plan = planByKey.get(pl.groupId)!;
-      const site = traineeById.get(pl.userId)?.physicalSiteId || "unassigned";
-      plan.sites[site] = (plan.sites[site] || 0) + 1;
+    // 4. Seat them, one location at a time, only into that location's groups.
+    const placements: { userId: string; groupId: string; slotType: SlotType }[] = [];
+    for (const site of PRACTICAL_SITES) {
+      const people = toPlaceBySite.get(site.id);
+      if (!people?.length) continue;
+      const sitePlans = planGroups.filter((p) => p.site.id === site.id);
+      const result = allocate(sitePlans.map((p) => p.seats), people);
+      placements.push(...result.placements);
+      unplaced.push(...result.unplaced.map((u) => ({ userId: u.userId, track: u.track, reason: `${site.name}: ${u.reason}` })));
+      for (const pl of result.placements) {
+        const plan = planByKey.get(pl.groupId)!;
+        plan.sites[site.id] = (plan.sites[site.id] || 0) + 1;
+      }
     }
 
     // 5. Apply (unless this is a preview).
@@ -2666,6 +2774,7 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
               .values({
                 cohortId,
                 name: p.name,
+                siteId: p.site.id,
                 practicalDay: p.practicalDay,
                 traineeCapacity: p.seats.traineeCapacity,
                 proxyCapacity: p.seats.proxyCapacity,
@@ -2674,15 +2783,15 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
             realIdForKey.set(p.key, created.id);
           } else {
             realIdForKey.set(p.key, p.key);
-            const existing = byLetter.get(p.letter)!;
+            const existing = existingById.get(p.key)!;
             if (!existing.practicalDay || existing.practicalDay === "To be decided") {
               await tx.update(groups).set({ practicalDay: p.practicalDay, updatedAt: new Date() }).where(eq(groups.id, p.key));
             }
           }
         }
 
-        if (mode === "reset" && azGroupIds.length) {
-          await tx.delete(groupMembers).where(inArray(groupMembers.groupId, azGroupIds));
+        if (mode === "reset" && plannedGroupIds.length) {
+          await tx.delete(groupMembers).where(inArray(groupMembers.groupId, plannedGroupIds));
         }
 
         for (const c of slotChanges) {
@@ -2705,12 +2814,13 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
 
     // 6. Summary for the admin page.
     const person = (userId: string) => {
-      const t = traineeById.get(userId);
+      const t = traineeById.get(userId) || memberById.get(userId);
       return t
         ? { name: `${t.firstName} ${t.lastName}`.trim(), email: t.email, accountSetUp: t.isActive }
         : { name: "", email: "", accountSetUp: null };
     };
-    const groupName = (key: string) => planByKey.get(key)?.name || "Another group";
+    const groupName = (key: string) => planByKey.get(key)?.name || existingById.get(key)?.name || "Another group";
+    const plannedSiteOf = (groupKey: string) => planByKey.get(groupKey)?.site.id;
 
     return res.json({
       dryRun,
@@ -2729,13 +2839,34 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
         placedNow: placements.length,
         placedAsProxy: placements.filter((p) => p.slotType === "proxy").length,
         unplaced: unplaced.length,
+        noLocation: noLocationCount,
+        wrongLocation: wrongLocation.length,
+        inGroupsWithoutLocation: inGroupsWithoutLocation.size,
         groupsToCreate: planGroups.filter((p) => p.isNew).length,
         totalTraineePlaces: planGroups.reduce((n, p) => n + p.seats.traineeCapacity, 0),
         totalProxyPlaces: planGroups.reduce((n, p) => n + p.seats.proxyCapacity, 0),
       },
+      // One row per physical location.
+      locations: PRACTICAL_SITES.map((site) => {
+        const sitePlans = planGroups.filter((p) => p.site.id === site.id);
+        return {
+          id: site.id,
+          name: site.name,
+          groupCount: site.groupCount,
+          groupsToCreate: sitePlans.filter((p) => p.isNew).length,
+          trainees: trainees.filter((t) => siteById(t.physicalSiteId)?.id === site.id).length,
+          placedNow: placements.filter((pl) => plannedSiteOf(pl.groupId) === site.id).length,
+          seated: sitePlans.reduce((n, p) => n + p.seats.traineeTotal + p.seats.proxyTotal, 0),
+          traineePlaces: sitePlans.reduce((n, p) => n + p.seats.traineeCapacity, 0),
+          proxyPlaces: sitePlans.reduce((n, p) => n + p.seats.proxyCapacity, 0),
+        };
+      }),
       groups: planGroups.map((p) => ({
         id: p.isNew ? null : p.key,
         name: p.name,
+        siteId: p.site.id,
+        siteName: p.site.name,
+        code: p.code,
         practicalDay: p.practicalDay,
         isNew: p.isNew,
         traineeTotal: p.seats.traineeTotal,
@@ -2747,6 +2878,12 @@ cohortRouter.post("/:id/groups/auto-allocate", async (req: Request, res: Respons
       })),
       unplaced: unplaced.map((u) => ({ userId: u.userId, ...person(u.userId), track: u.track, reason: u.reason })),
       overCapacity: overCapacity.map((o) => ({ userId: o.userId, ...person(o.userId), group: groupName(o.groupId) })),
+      wrongLocation: wrongLocation.map((w) => ({
+        userId: w.userId,
+        ...person(w.userId),
+        group: groupName(w.groupId),
+        ownLocation: siteById(w.personSiteId)?.name || null,
+      })),
       droppedByReset: droppedByReset.length,
       slotChanges: slotChanges.length,
     });
@@ -2873,10 +3010,16 @@ cohortRouter.delete("/:cohortId/groups/:groupId/trainers/:trainerId", async (req
   }
 });
 
+// POST /cohorts/:id/notify-group-assignment  { timeRange?, dryRun? }
+//
+// Emails each trainee of the cohort their practical group, day, time and the
+// physical location OF THEIR GROUP (groups.site_id → config/practical-sites.json).
+// Nobody gets a guessed location: people with no group, or whose group has no
+// location yet, are not emailed and are listed in `skipped` with the reason.
+// (A "location" field in the body, sent by older admin pages, is ignored.)
 cohortRouter.post("/:id/notify-group-assignment", async (req: Request, res: Response) => {
   const schema = z.object({
-    location: z.string().optional().default("LAUTECH Ogbomoso"),
-    timeRange: z.string().optional().default("9:00 AM - 5:00 PM"),
+    timeRange: z.string().trim().min(1).max(100).optional().default("9:00 AM - 5:00 PM"),
     dryRun: z.boolean().optional().default(false),
   });
 
@@ -2884,7 +3027,7 @@ cohortRouter.post("/:id/notify-group-assignment", async (req: Request, res: Resp
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   const cohortId = req.params.id;
-  const { location, timeRange, dryRun } = parsed.data;
+  const { timeRange, dryRun } = parsed.data;
 
   try {
     const [cohort] = await db
@@ -2910,45 +3053,59 @@ cohortRouter.post("/:id/notify-group-assignment", async (req: Request, res: Resp
       .innerJoin(users, eq(users.id, cohortMembers.userId))
       .where(eq(cohortMembers.cohortId, cohortId));
 
-    // Fetch groups in cohort
+    // Groups in this cohort, with their location
     const cohortGroups = await db
       .select()
       .from(groups)
       .where(eq(groups.cohortId, cohortId));
 
-    const groupMap = new Map<string, { name: string; practicalDay?: string | null }>(
-      cohortGroups.map((g) => [g.id, { name: g.name, practicalDay: g.practicalDay }])
+    type GroupInfo = { name: string; practicalDay?: string | null; location: string | null };
+    const groupMap = new Map<string, GroupInfo>(
+      cohortGroups.map((g) => [g.id, { name: g.name, practicalDay: g.practicalDay, location: siteById(g.siteId)?.name || null }])
     );
 
-    // Fetch group memberships
-    const allGroupMembers = await db
-      .select({
-        userId: groupMembers.userId,
-        groupId: groupMembers.groupId,
-      })
-      .from(groupMembers);
+    // Memberships of this cohort's groups only
+    const cohortGroupIds = cohortGroups.map((g) => g.id);
+    const memberships = cohortGroupIds.length
+      ? await db
+          .select({ userId: groupMembers.userId, groupId: groupMembers.groupId })
+          .from(groupMembers)
+          .where(inArray(groupMembers.groupId, cohortGroupIds))
+      : [];
 
-    const userGroupMap = new Map<string, { name: string; practicalDay?: string | null }>();
-    for (const gm of allGroupMembers) {
-      if (groupMap.has(gm.groupId)) {
-        userGroupMap.set(gm.userId, groupMap.get(gm.groupId)!);
-      }
+    const userGroupMap = new Map<string, GroupInfo>();
+    for (const gm of memberships) {
+      const g = groupMap.get(gm.groupId);
+      if (g) userGroupMap.set(gm.userId, g);
     }
 
-    const recipients = enrolledUsers.map((u) => {
-      const assignedGroup = userGroupMap.get(u.id);
-      return {
+    const recipients: {
+      id: string; email: string; firstName: string; lastName: string;
+      groupName: string; practicalDay?: string; location: string;
+    }[] = [];
+    const skipped: { email: string; name: string; group: string | null; reason: string }[] = [];
+
+    for (const u of enrolledUsers) {
+      const g = userGroupMap.get(u.id);
+      const name = `${u.firstName} ${u.lastName}`.trim();
+      if (!g) {
+        skipped.push({ email: u.email, name, group: null, reason: "Not in a practical group yet" });
+        continue;
+      }
+      if (!g.location) {
+        skipped.push({ email: u.email, name, group: g.name, reason: "Their group has no physical location yet" });
+        continue;
+      }
+      recipients.push({
         id: u.id,
         email: u.email,
         firstName: u.firstName,
         lastName: u.lastName,
-        cohortName: cohort.name,
-        groupName: assignedGroup?.name || "Group Unassigned",
-        practicalDay: assignedGroup?.practicalDay || undefined,
-        location,
-        timeRange,
-      };
-    });
+        groupName: g.name,
+        practicalDay: g.practicalDay || undefined,
+        location: g.location,
+      });
+    }
 
     if (!dryRun) {
       for (const recipient of recipients) {
@@ -2956,30 +3113,37 @@ cohortRouter.post("/:id/notify-group-assignment", async (req: Request, res: Resp
           email: recipient.email,
           firstName: recipient.firstName,
           lastName: recipient.lastName,
-          cohortName: recipient.cohortName,
+          cohortName: cohort.name,
           groupName: recipient.groupName,
           practicalDay: recipient.practicalDay,
           location: recipient.location,
-          timeRange: recipient.timeRange,
+          timeRange,
         });
       }
     }
 
+    const byLocation: Record<string, number> = {};
+    for (const r of recipients) byLocation[r.location] = (byLocation[r.location] || 0) + 1;
+
     return res.json({
       message: dryRun
-        ? `Dry run: Ready to notify ${recipients.length} trainees in ${cohort.name}`
-        : `Dispatched group & physical training notifications to ${recipients.length} trainees in ${cohort.name}`,
+        ? `Dry run: Ready to notify ${recipients.length} trainees in ${cohort.name}` +
+          (skipped.length ? ` (${skipped.length} not emailed — see the list)` : "")
+        : `Dispatched group & physical training notifications to ${recipients.length} trainees in ${cohort.name}` +
+          (skipped.length ? ` (${skipped.length} not emailed — see the list)` : ""),
       count: recipients.length,
       cohortName: cohort.name,
-      location,
       timeRange,
+      byLocation,
       dryRun,
       recipients: recipients.map((r) => ({
         email: r.email,
         name: `${r.firstName} ${r.lastName}`,
         group: r.groupName,
+        location: r.location,
         practicalDay: r.practicalDay || "N/A",
       })),
+      skipped,
     });
   } catch (err) {
     console.error("POST /cohorts/:id/notify-group-assignment error:", err);

@@ -50,15 +50,37 @@ export const PRACTICAL_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Fr
 
 export const groupNameForLetter = (letter: string) => `Group ${letter}`;
 
-// "Group F" → "F"; anything that isn't a single-letter group name → null.
+// Group codes run A … Z, then AA, AB … AZ, BA … (like spreadsheet columns).
+// 0 → "A", 25 → "Z", 26 → "AA", 30 → "AE".
+export function groupCodeAt(index: number): string {
+  let n = index;
+  let code = "";
+  do {
+    code = GROUP_LETTERS[n % 26] + code;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return code;
+}
+
+// "A" → 0, "AE" → 30; anything else (empty, digits, 3+ letters) → -1.
+export function groupCodeIndex(code: string): number {
+  const c = (code || "").trim().toUpperCase();
+  if (!/^[A-Z]{1,2}$/.test(c)) return -1;
+  let n = 0;
+  for (const ch of c) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n - 1;
+}
+
+// The code at the end of a group name: "Group F" → "F",
+// "NAPRI Shika – Group AE" → "AE"; no "Group <1–2 letters>" ending → null.
 export function groupLetter(name: string): string | null {
-  const m = /^\s*group\s+([a-z])\s*$/i.exec(name || "");
+  const m = /(?:^|\s)group\s+([a-z]{1,2})\s*$/i.exec(name || "");
   return m ? m[1].toUpperCase() : null;
 }
 
-// A=Mon … E=Fri, F=Mon, G=Tue … (the same cycle for all 26 letters).
-export function defaultPracticalDay(letter: string): string {
-  const idx = GROUP_LETTERS.indexOf(letter.toUpperCase());
+// A=Mon … E=Fri, F=Mon, G=Tue … continuing through AA, AB … in the same cycle.
+export function defaultPracticalDay(code: string): string {
+  const idx = groupCodeIndex(code);
   return PRACTICAL_DAYS[(idx < 0 ? 0 : idx) % PRACTICAL_DAYS.length];
 }
 

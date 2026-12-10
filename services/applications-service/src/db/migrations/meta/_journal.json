@@ -197,6 +197,13 @@
       "when": 1796083860000,
       "tag": "0027_verification_bookings",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796083920000,
+      "tag": "0028_booking_rebook_release",
+      "breakpoints": true
     }
   ]
 }

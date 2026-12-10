@@ -114,6 +114,10 @@ export const groups = pgTable("groups", {
   description: text("description"),
   practicalDay: varchar("practical_day", { length: 255 }),
 
+  // Physical training location (a site id from config/practical-sites.json,
+  // the same ids as users.physical_site_id). Null = not tied to a location yet.
+  siteId: varchar("site_id", { length: 100 }),
+
   // Places per group: regular trainee places (with per-track limits, see
   // services/groupAllocation.ts) plus flexible proxy places for overflow.
   traineeCapacity: integer("trainee_capacity").notNull().default(50),

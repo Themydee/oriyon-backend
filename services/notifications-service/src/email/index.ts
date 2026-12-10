@@ -484,7 +484,7 @@ export const templates = {
     firstName: string,
     cohortName: string,
     groupName: string,
-    location: string = "LAUTECH Ogbomoso",
+    location: string = "To be confirmed",
     timeRange: string = "9:00 AM – 5:00 PM",
     practicalDay?: string,
     baseUrl?: string

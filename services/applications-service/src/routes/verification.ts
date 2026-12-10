@@ -7,13 +7,17 @@
 // POST /verification/applications/:id/attempts   record a call (insert-only)
 // POST /verification/applications/:id/phone-test  start the live phone test (new code)
 // GET  /verification/applications/:id/phone-test  latest phone test and its answers
-// POST /verification/applications/:id/booking     book (or move) a call time
+// POST /verification/applications/:id/booking     book, or rebook (reason required)
 // POST /verification/applications/:id/booking/cancel
+// POST /verification/applications/:id/booking/release  admin: free the applicant
 // GET  /verification/bookings/summary             admin: bookings per verifier
 //
-// Bookings (utils/verificationBooking.ts): while an applicant has a live
-// booking, only the verifier who booked (or an admin) may record calls or
-// start a phone test, and no one else can book them.
+// Bookings (utils/verificationBooking.ts): once a verifier books an applicant,
+// the applicant is theirs. Other verifiers get 403 code "booked_by_colleague"
+// on the applicant, its calls and phone test, can't book them, and see the
+// applicant on the list without a phone number. This lasts while the booking
+// is live and after the booked call is recorded; it ends on cancel or lapse
+// before a call, or when an admin releases the applicant.
 //
 // For the Applicant Verification Team (role applicant_verifier) and admins.
 // The gateway allows only those two roles; the role and scope are checked here
@@ -53,7 +57,9 @@ import {
   BOOKING,
   bookingColumns,
   bookingCondition,
+  holdsLock,
   liveBooking,
+  lockMessage,
   parseBookingFilter,
   presentBooking,
   validateBookingBody,
@@ -229,7 +235,7 @@ async function logAccess(entry: {
   await db.execute(sql`
     INSERT INTO verification_access_log (user_id, user_role, action, application_id, filters)
     VALUES (${entry.userId}, ${entry.role}, ${entry.action}, ${entry.applicationId ?? null},
-            ${entry.filters ? JSON.stringify(entry.filters) : null}::jsonb)
+            ${entry.filters ? JSON.stringify(entry.filters) : null}::text::jsonb)
   `);
 }
 
@@ -337,6 +343,16 @@ router.get("/applications/:id", async (req: Request, res: Response) => {
     // Out of scope looks exactly like not found.
     if (!row) return notFound();
 
+    // A colleague has this applicant: nothing about them is sent.
+    const presented = presentBooking(row, access);
+    if (presented.lockedOut) {
+      return res.status(403).json({
+        error: lockMessage(presented.lock?.heldByName ?? null),
+        code: "booked_by_colleague",
+        bookedBy: presented.lock?.heldByName ?? null,
+      });
+    }
+
     try {
       await logAccess({ userId: access.userId, role: access.role, action: "view", applicationId: id });
     } catch (logErr: any) {
@@ -344,21 +360,16 @@ router.get("/applications/:id", async (req: Request, res: Response) => {
       return res.status(500).json({ error: "The applicant could not be opened. Please try again." });
     }
 
-    // Admins also see the applicant's booking history (newest first).
+    // Booking history (newest first): admins in full; the verifier who has the
+    // applicant sees it without anyone's email.
     let bookingHistory: any[] | undefined;
-    if (access.role === "admin") {
-      bookingHistory = rowsOf(await db.execute(sql`
-        SELECT id, verifier_email AS "verifierEmail", verifier_first_name AS "verifierFirstName", ${isoUtc(sql`slot_at`)} AS "slotAt", note,
-          ${isoUtc(sql`created_at`)} AS "createdAt", created_by_email AS "createdByEmail",
-          ${isoUtc(sql`ended_at`)} AS "endedAt", end_reason AS "endReason", ended_by_email AS "endedByEmail",
-          cancel_reason AS "cancelReason"
-        FROM verification_bookings WHERE application_id = ${id}
-        ORDER BY created_at DESC LIMIT 20
-      `));
+    if (access.role === "admin" || presented.lock?.heldByMe) {
+      const rows = await bookingHistoryOf(id);
+      bookingHistory = access.role === "admin" ? rows : rows.map((h) => verifierHistoryEntry(h, access.userId));
     }
 
     return res.json({
-      ...presentBooking(row, access),
+      ...presented,
       bookingHistory,
       devices: parseJsonArray(row.devices),
       biggestChallenge: parseJsonArray(row.biggestChallenge),
@@ -385,6 +396,20 @@ function rowsOf(result: any): any[] {
   return (result?.rows ?? result ?? []) as any[];
 }
 
+// JSON written before patch 30 was stored as a JSON *string* (postgres-js
+// encoded the already-stringified value again because of the ::jsonb cast),
+// so it reads back as text. Parse that; leave real objects/arrays alone.
+// New writes use ::text::jsonb and store proper JSON.
+function fromJson<T>(value: unknown): T | null {
+  if (value == null) return null;
+  if (typeof value !== "string") return value as T;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return null;
+  }
+}
+
 // Admins see who recorded each call; verifiers see "you" or a colleague.
 // canCorrect mirrors the POST rules so the page only offers what will work.
 function presentAttempt(row: any, access: Extract<Access, { ok: true }>) {
@@ -392,6 +417,8 @@ function presentAttempt(row: any, access: Extract<Access, { ok: true }>) {
   const mine = !!access.userId && verifierId === access.userId;
   return {
     ...rest,
+    scores: fromJson<Record<string, number>>(row.scores),
+    redFlags: fromJson<string[]>(row.redFlags),
     recordedByMe: mine,
     recordedBy: access.role === "admin" ? verifierEmail || verifierId || "Unknown" : mine ? "You" : "Another team member",
     canCorrect: !row.corrected && (access.role === "admin" || mine),
@@ -447,14 +474,70 @@ async function liveBookingOf(id: string): Promise<{ id: string; verifierId: stri
   return row ?? null;
 }
 
-// Error message when someone else holds the applicant's booking; null if the
-// caller may go ahead (no booking, their own, or an admin).
+// The verifier who has the applicant (utils/verificationBooking.ts), if any.
+async function lockHolderOf(
+  id: string,
+  client: Pick<typeof db, "execute"> = db, // or a transaction
+): Promise<{ verifierId: string; verifierEmail: string | null; verifierFirstName: string | null } | null> {
+  const [row] = rowsOf(await client.execute(sql`
+    SELECT b.verifier_id AS "verifierId", b.verifier_email AS "verifierEmail", b.verifier_first_name AS "verifierFirstName"
+    FROM verification_bookings b
+    WHERE b.application_id = ${id} AND ${holdsLock}
+    ORDER BY b.created_at DESC LIMIT 1
+  `));
+  return row ?? null;
+}
+
+// Error message when a colleague has the applicant; null if the caller may go
+// ahead (nobody has them, they're the caller's, or the caller is an admin).
 async function bookedByOther(access: Extract<Access, { ok: true }>, id: string): Promise<string | null> {
   if (access.role === "admin") return null;
-  const booking = await liveBookingOf(id);
-  if (!booking || booking.verifierId === access.userId) return null;
-  const who = booking.verifierFirstName || "A colleague";
-  return `${who} has booked this applicant. Only they (or an admin) can record calls until the booking ends.`;
+  const holder = await lockHolderOf(id);
+  if (!holder || holder.verifierId === access.userId) return null;
+  return lockMessage(holder.verifierFirstName);
+}
+
+const lockedResponse = (res: Response, message: string) =>
+  res.status(403).json({ error: message, code: "booked_by_colleague" });
+
+// Every booking for one applicant, newest first, with the time it replaced
+// and why it was rebooked (from the row it replaced).
+async function bookingHistoryOf(id: string): Promise<any[]> {
+  return rowsOf(await db.execute(sql`
+    SELECT b.id, b.verifier_id AS "verifierId", b.verifier_email AS "verifierEmail", b.verifier_first_name AS "verifierFirstName",
+      ${isoUtc(sql`b.slot_at`)} AS "slotAt", b.note,
+      ${isoUtc(sql`b.created_at`)} AS "createdAt", b.created_by_id AS "createdById", b.created_by_email AS "createdByEmail",
+      ${isoUtc(sql`b.ended_at`)} AS "endedAt", b.end_reason AS "endReason", b.ended_by_email AS "endedByEmail",
+      b.cancel_reason AS "cancelReason",
+      ${isoUtc(sql`b.released_at`)} AS "releasedAt", b.released_by_email AS "releasedByEmail", b.release_reason AS "releaseReason",
+      b.replaces_id AS "replacesId",
+      ${isoUtc(sql`p.slot_at`)} AS "previousSlotAt", p.rebook_category AS "rebookCategory", p.rebook_note AS "rebookNote"
+    FROM verification_bookings b
+    LEFT JOIN verification_bookings p ON p.id = b.replaces_id
+    WHERE b.application_id = ${id}
+    ORDER BY b.created_at DESC
+    LIMIT 50
+  `));
+}
+
+// The same history for the verifier who has the applicant: no emails or ids.
+function verifierHistoryEntry(h: any, userId: string | null) {
+  return {
+    id: h.id,
+    verifierFirstName: h.verifierFirstName,
+    slotAt: h.slotAt,
+    note: h.note,
+    createdAt: h.createdAt,
+    createdByMe: !!userId && h.createdById === userId,
+    endedAt: h.endedAt,
+    endReason: h.endReason,
+    cancelReason: h.cancelReason,
+    releasedAt: h.releasedAt,
+    replacesId: h.replacesId,
+    previousSlotAt: h.previousSlotAt,
+    rebookCategory: h.rebookCategory,
+    rebookNote: h.rebookNote,
+  };
 }
 
 router.get("/applications/:id/attempts", async (req: Request, res: Response) => {
@@ -467,6 +550,9 @@ router.get("/applications/:id/attempts", async (req: Request, res: Response) => 
 
   try {
     if (!(await inScope(access, id))) return notFound();
+
+    const locked = await bookedByOther(access, id);
+    if (locked) return lockedResponse(res, locked);
 
     try {
       await logAccess({ userId: access.userId, role: access.role, action: "history", applicationId: id });
@@ -507,7 +593,7 @@ router.post("/applications/:id/attempts", async (req: Request, res: Response) =>
 
     // Corrections to past records are allowed; new calls follow the booking.
     const blocked = a.correctsId ? null : await bookedByOther(access, id);
-    if (blocked) return res.status(403).json({ error: blocked });
+    if (blocked) return lockedResponse(res, blocked);
 
     if (a.correctsId) {
       const [target] = rowsOf(await db.execute(sql`
@@ -550,8 +636,8 @@ router.post("/applications/:id/attempts", async (req: Request, res: Response) =>
       ) VALUES (
         ${id}, ${access.userId}, ${userEmail}, ${access.role}, ${a.attemptedAt.toISOString()}::timestamptz AT TIME ZONE 'UTC',
         ${a.channel}, ${a.attemptResult},
-        ${a.scores ? JSON.stringify(a.scores) : null}::jsonb, ${a.total},
-        ${a.redFlags.length ? JSON.stringify(a.redFlags) : null}::jsonb,
+        ${a.scores ? JSON.stringify(a.scores) : null}::text::jsonb, ${a.total},
+        ${a.redFlags.length ? JSON.stringify(a.redFlags) : null}::text::jsonb,
         ${a.suggestedOutcome}, ${a.outcome}, ${a.outcomeReason}, ${a.notes}, ${RUBRIC.version},
         ${a.fareNgn}, ${a.digitalTask}, ${a.phoneTestId}::uuid, ${a.correctsId}::uuid, 'portal'
       )
@@ -612,7 +698,7 @@ const phoneTestSelection = sql`
 function presentPhoneTest(row: any, access: Extract<Access, { ok: true }>) {
   const mine = !!access.userId && row.startedById === access.userId;
   const status = row.submittedAt ? "submitted" : row.cancelledAt ? "cancelled" : !row.active ? "expired" : row.openedAt ? "opened" : "waiting";
-  const answers = (row.answers as PhoneTestAnswers | null) ?? null;
+  const answers = fromJson<PhoneTestAnswers>(row.answers);
   return {
     id: row.id,
     status,
@@ -657,7 +743,7 @@ router.post("/applications/:id/phone-test", async (req: Request, res: Response) 
     if (!(await inScope(access, id))) return notFound();
 
     const blocked = await bookedByOther(access, id);
-    if (blocked) return res.status(403).json({ error: blocked });
+    if (blocked) return lockedResponse(res, blocked);
 
     try {
       await logAccess({ userId: access.userId, role: access.role, action: "phone_test", applicationId: id });
@@ -711,6 +797,8 @@ router.get("/applications/:id/phone-test", async (req: Request, res: Response) =
 
   try {
     if (!(await inScope(access, id))) return notFound();
+    const locked = await bookedByOther(access, id);
+    if (locked) return lockedResponse(res, locked);
     const row = await latestPhoneTest(id);
     res.setHeader("Cache-Control", "no-store");
     return res.json({ test: row ? presentPhoneTest(row, access) : null });
@@ -722,8 +810,10 @@ router.get("/applications/:id/phone-test", async (req: Request, res: Response) =
 
 // ── Call bookings (utils/verificationBooking.ts) ──
 
-// Book a call time, or move an existing booking (the booker or an admin; the
-// booking stays with the verifier who made it).
+// Book a call time, or rebook it (the verifier who has the applicant, or an
+// admin). A rebook needs rebookCategory and rebookNote, saved on the old row.
+// The booking always goes to the verifier who has the applicant: an admin
+// booking or rebooking does it on their behalf.
 router.post("/applications/:id/booking", async (req: Request, res: Response) => {
   const access = await resolveAccess(req, "all");
   if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
@@ -762,13 +852,19 @@ router.post("/applications/:id/booking", async (req: Request, res: Response) => 
         WHERE application_id = ${id} AND ended_at IS NULL
         FOR UPDATE
       `));
-      if (current && current.verifierId !== access.userId && access.role !== "admin") {
-        return { conflict: true as const, holder: current.verifierFirstName as string | null };
+      // Who has the applicant: the live booking, or a booked call already done.
+      const holder = current ?? (await lockHolderOf(id, tx));
+      if (holder && holder.verifierId !== access.userId && access.role !== "admin") {
+        return { result: "conflict" as const, holder: holder.verifierFirstName as string | null };
+      }
+      if (current && !(checked.rebookCategory && checked.rebookNote && checked.rebookNote.length >= 3)) {
+        return { result: "needs_reason" as const, holder: null };
       }
       if (current) {
         await tx.execute(sql`
           UPDATE verification_bookings
-          SET ended_at = now(), end_reason = 'moved', ended_by_id = ${access.userId}, ended_by_email = ${userEmail}
+          SET ended_at = now(), end_reason = 'moved', ended_by_id = ${access.userId}, ended_by_email = ${userEmail},
+              rebook_category = ${checked.rebookCategory}, rebook_note = ${checked.rebookNote}
           WHERE id = ${current.id}
         `);
       }
@@ -776,17 +872,23 @@ router.post("/applications/:id/booking", async (req: Request, res: Response) => 
         INSERT INTO verification_bookings (
           application_id, verifier_id, verifier_email, verifier_first_name, slot_at, note, created_by_id, created_by_email, replaces_id
         ) VALUES (
-          ${id}, ${current ? current.verifierId : access.userId}, ${current ? current.verifierEmail : userEmail},
-          ${current ? current.verifierFirstName : firstName},
+          ${id}, ${holder ? holder.verifierId : access.userId}, ${holder ? holder.verifierEmail : userEmail},
+          ${holder ? holder.verifierFirstName : firstName},
           ${checked.slotAt.toISOString()}::timestamptz AT TIME ZONE 'UTC', ${checked.note},
           ${access.userId}, ${userEmail}, ${current ? current.id : null}::uuid
         )
       `);
-      return { conflict: false as const, holder: null };
+      return { result: "ok" as const, holder: null };
     });
 
-    if (outcome.conflict) {
-      return res.status(409).json({ error: `${outcome.holder || "A colleague"} has already booked this applicant.` });
+    if (outcome.result === "conflict") {
+      return res.status(409).json({ error: lockMessage(outcome.holder), code: "booked_by_colleague" });
+    }
+    if (outcome.result === "needs_reason") {
+      return res.status(400).json({
+        error: "This call is already booked. To rebook it, choose why and add a short note.",
+        code: "rebook_reason_required",
+      });
     }
 
     const [row] = await db
@@ -837,6 +939,49 @@ router.post("/applications/:id/booking/cancel", async (req: Request, res: Respon
   }
 });
 
+// Admin: release the applicant from the verifier who has them, e.g. the
+// verifier left or the applicant needs someone else. Ends any live booking
+// ("released") and marks every booking row released, so nobody holds the
+// applicant until someone books them again. Body: { reason } (required).
+router.post("/applications/:id/booking/release", async (req: Request, res: Response) => {
+  const access = await resolveAccess(req, "all");
+  if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
+  if (access.role !== "admin" || !access.userId) return res.status(403).json({ error: "Only an admin can release an applicant." });
+
+  const notFound = () => res.status(404).json({ error: "Applicant not found." });
+  const id = req.params.id;
+  if (!UUID.test(id)) return notFound();
+
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 300) : "";
+  if (reason.length < 3) return res.status(400).json({ error: "Say why the applicant is being released." });
+  const userEmail = (req.headers["x-user-email"] as string | undefined) || null;
+
+  try {
+    if (!(await inScope(access, id))) return notFound();
+    const holder = await lockHolderOf(id);
+    if (!holder) return res.status(404).json({ error: "No verifier has this applicant." });
+
+    await logAccess({ userId: access.userId, role: access.role, action: "booking", applicationId: id });
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`
+        UPDATE verification_bookings
+        SET ended_at = now(), end_reason = 'released', ended_by_id = ${access.userId}, ended_by_email = ${userEmail},
+            cancel_reason = ${reason}
+        WHERE application_id = ${id} AND ended_at IS NULL
+      `);
+      await tx.execute(sql`
+        UPDATE verification_bookings
+        SET released_at = now(), released_by_id = ${access.userId}, released_by_email = ${userEmail}, release_reason = ${reason}
+        WHERE application_id = ${id} AND released_at IS NULL
+      `);
+    });
+    return res.json({ released: true });
+  } catch (err: any) {
+    console.error("[verification] Booking release error:", err?.message || err);
+    return res.status(500).json({ error: "The applicant could not be released. Please try again." });
+  }
+});
+
 // Admin: bookings per verifier, by email (Lagos dates). Counts only.
 router.get("/bookings/summary", async (req: Request, res: Response) => {
   const role = String(req.headers["x-user-role"] || "").toLowerCase();
@@ -852,7 +997,9 @@ router.get("/bookings/summary", async (req: Request, res: Response) => {
         count(*) FILTER (WHERE ${notWithdrawn} AND ${lagosDate(sql`b.slot_at`)} = ${today})::int AS "today",
         count(*) FILTER (WHERE ${notWithdrawn} AND ${lagosDate(sql`b.slot_at`)} BETWEEN ${today} AND ${today} + 6)::int AS "next7Days",
         count(*) FILTER (WHERE b.end_reason = 'call_recorded')::int AS "completed",
-        count(*) FILTER (WHERE b.end_reason = 'lapsed' OR (b.ended_at IS NULL AND NOT (${liveBooking})))::int AS "lapsed"
+        count(*) FILTER (WHERE b.end_reason = 'lapsed' OR (b.ended_at IS NULL AND NOT (${liveBooking})))::int AS "lapsed",
+        count(*) FILTER (WHERE b.end_reason = 'moved')::int AS "rebooked",
+        count(DISTINCT b.application_id) FILTER (WHERE ${holdsLock})::int AS "holding"
       FROM verification_bookings b
       WHERE b.verifier_email IS NOT NULL
       GROUP BY LOWER(b.verifier_email)

@@ -785,6 +785,16 @@ export const verificationBookings = pgTable(
     endedById: varchar("ended_by_id", { length: 100 }),
     endedByEmail: varchar("ended_by_email", { length: 255 }),
     cancelReason: text("cancel_reason"),
+    // Set on the old row when a booking is rebooked (end_reason "moved"):
+    // why the call time changed (migration 0028).
+    rebookCategory: varchar("rebook_category", { length: 30 }),
+    rebookNote: text("rebook_note"),
+    // An admin released the applicant from this verifier (migration 0028).
+    // Released rows no longer give anyone the applicant.
+    releasedAt: timestamp("released_at"),
+    releasedById: varchar("released_by_id", { length: 100 }),
+    releasedByEmail: varchar("released_by_email", { length: 255 }),
+    releaseReason: text("release_reason"),
   },
   (table) => ({
     liveIdx: uniqueIndex("idx_verification_bookings_live")

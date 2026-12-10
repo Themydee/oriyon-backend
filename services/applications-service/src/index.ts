@@ -268,6 +268,13 @@ export async function ensureDbColumnsExist() {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_verification_bookings_live ON verification_bookings (application_id) WHERE ended_at IS NULL;
       CREATE INDEX IF NOT EXISTS idx_verification_bookings_verifier_slot ON verification_bookings (verifier_id, slot_at);
       CREATE INDEX IF NOT EXISTS idx_verification_bookings_app_created ON verification_bookings (application_id, created_at);
+      -- Rebook reasons and admin release (migration 0028).
+      ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS rebook_category VARCHAR(30);
+      ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS rebook_note TEXT;
+      ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS released_at TIMESTAMP;
+      ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS released_by_id VARCHAR(100);
+      ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS released_by_email VARCHAR(255);
+      ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS release_reason TEXT;
 
       -- EEWYLA Referee Verification System
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS referee_declaration_confirmed BOOLEAN DEFAULT false;
