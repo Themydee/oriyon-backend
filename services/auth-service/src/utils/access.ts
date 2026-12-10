@@ -76,6 +76,8 @@ export function resolveScope(account: AccountAccessFields): Scope {
 const SECTION_ROLES: Record<string, readonly string[]> = {
   applications:          ["admin", "sub_admin"],
   verification:          ["admin", "applicant_verifier"],
+  staff_activity:        ["admin"],
+  cohort_review:         ["admin"],
   funding_desk:          ["admin", "sub_admin", "funding_researcher", "verifier"],
   cooperative_admin:     ["admin"],
   workshops:             ["admin", "sub_admin"],

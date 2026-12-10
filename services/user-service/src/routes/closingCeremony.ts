@@ -24,6 +24,26 @@ const SEARCH_MIN_CHARS = 3;
 const SEARCH_MAX_RESULTS = 5;
 const ADMIN_ROLES = ["admin", "sub_admin"];
 
+// Registration (and the Cohort 1 name search it needs) stops when the
+// ceremony starts: Monday 14 December 2026, 10:00 WAT. Set
+// CLOSING_CEREMONY_REGISTRATION_CLOSES_AT (ISO time) to move it.
+const DEFAULT_CLOSES_AT = "2026-12-14T09:00:00.000Z";
+
+export function closingCeremonyRegistrationOpen(now = Date.now()): boolean {
+  const configured = process.env.CLOSING_CEREMONY_REGISTRATION_CLOSES_AT?.trim();
+  let closesAt = Date.parse(configured || DEFAULT_CLOSES_AT);
+  if (Number.isNaN(closesAt)) {
+    console.warn("[closing-ceremony] CLOSING_CEREMONY_REGISTRATION_CLOSES_AT is not a valid date; using the default.");
+    closesAt = Date.parse(DEFAULT_CLOSES_AT);
+  }
+  return now < closesAt;
+}
+
+const REGISTRATION_CLOSED = {
+  error: "Registration for the EEWYLA Closing Ceremony is closed.",
+  code: "registration_closed",
+};
+
 // Last 10 digits of a Nigerian mobile number, or null if it isn't one.
 // Accepts 0803…, 803…, +234 803…, 234803…, with spaces or dashes.
 export function normalisePhone(raw: unknown): string | null {
@@ -68,6 +88,9 @@ async function newReference(): Promise<string> {
 // ── GET /closing-ceremony/members?q= ─────────────────────────────
 // Names only (never email, phone or group), at most 5, Cohort 1 only.
 closingCeremonyRouter.get("/members", async (req: Request, res: Response) => {
+  // Once registration closes, the public name search closes with it.
+  if (!closingCeremonyRegistrationOpen()) return res.json({ results: [], registrationOpen: false });
+
   const q = String(req.query.q ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
   if (q.length < SEARCH_MIN_CHARS) return res.json({ results: [] });
 
@@ -141,6 +164,8 @@ const registrationSchema = z.discriminatedUnion("isCohort1Member", [
 ]);
 
 closingCeremonyRouter.post("/registrations", async (req: Request, res: Response) => {
+  if (!closingCeremonyRegistrationOpen()) return res.status(409).json(REGISTRATION_CLOSED);
+
   // Honeypot: real people never see or fill this field.
   if (typeof req.body?.website === "string" && req.body.website.trim() !== "") {
     return res.json({ success: true, reference: "CC-" + crypto.randomBytes(3).toString("hex").toUpperCase() });

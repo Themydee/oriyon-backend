@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import morgan from "morgan";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -77,6 +78,8 @@ app.use(helmet());
 app.use(cors());
 app.use(morgan("dev"));
 app.use(express.json());
+// Reads the website's refresh cookie (oriyon_rt) on /auth/refresh and /auth/logout.
+app.use(cookieParser());
 
 // ─────────────────────────────────────────────
 // ROUTES

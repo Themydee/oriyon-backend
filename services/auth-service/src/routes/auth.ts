@@ -14,6 +14,13 @@ import { hashToken, tokenLookupValues, generateOneTimeToken } from "../utils/tok
 import { resolveScope, resolvePermissions } from "../utils/access";
 import { MFA_CONFIGURED, mfaRequiredFor } from "../utils/mfa";
 import { createMfaChallenge } from "../utils/mfaChallenge";
+import {
+  wantsCookieSession,
+  readRefreshCookie,
+  setSessionCookies,
+  clearSessionCookies,
+  sessionResponse,
+} from "../utils/sessionCookies";
 
 // After a refresh token is rotated, the old one keeps working this long so two
 // browser tabs refreshing at the same moment don't log each other out.
@@ -259,7 +266,7 @@ router.post("/login", async (req: Request, res: Response) => {
       return res.json(challenge);
     }
 
-    return res.json(await completeSignIn(req, user, false));
+    return res.json(sessionResponse(req, res, await completeSignIn(req, user, false)));
   } catch (err: any) {
     console.error("[auth] login error:", err);
     await recordLoginEvent(req, "login", false, "server_error", { email: parsed.data.email });
@@ -270,19 +277,30 @@ router.post("/login", async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────
 // POST /auth/refresh
 // ─────────────────────────────────────────────
+//
+// The refresh token comes from the body (shop app, and the website's one-time
+// move from localStorage) or from the oriyon_rt cookie. In cookie mode
+// (X-Session-Mode: cookie) the new tokens go into cookies, the refresh token
+// is always rotated, and a failed refresh clears the cookies.
 router.post("/refresh", async (req: Request, res: Response) => {
-  const { refreshToken } = req.body;
-  if (!refreshToken) return res.status(400).json({ error: "Refresh token required" });
+  const cookieMode = wantsCookieSession(req);
+  const bodyToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken : undefined;
+  const refreshToken = bodyToken || readRefreshCookie(req);
+  const fail = (status: number, body: Record<string, unknown>) => {
+    if (cookieMode || !bodyToken) clearSessionCookies(res);
+    return res.status(status).json(body);
+  };
+  if (!refreshToken) return fail(cookieMode ? 401 : 400, { error: "Refresh token required" });
 
   let payload: { userId: string };
   try {
     payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET!) as { userId: string };
   } catch {
-    return res.status(401).json({ error: "Invalid refresh token" });
+    return fail(401, { error: "Invalid refresh token" });
   }
 
   const lookup = tokenLookupValues(refreshToken);
-  if (lookup.length === 0) return res.status(401).json({ error: "Invalid refresh token" });
+  if (lookup.length === 0) return fail(401, { error: "Invalid refresh token" });
 
   try {
     const [stored] = await db
@@ -292,7 +310,7 @@ router.post("/refresh", async (req: Request, res: Response) => {
       .limit(1);
 
     if (!stored || stored.expiresAt < new Date() || stored.userId !== payload.userId) {
-      return res.status(401).json({ error: "Invalid or expired refresh token" });
+      return fail(401, { error: "Invalid or expired refresh token" });
     }
 
     const [user] = await db
@@ -302,14 +320,14 @@ router.post("/refresh", async (req: Request, res: Response) => {
       .limit(1);
 
     if (!user || !user.isActive) {
-      return res.status(401).json({ error: "User not found or inactive" });
+      return fail(401, { error: "User not found or inactive" });
     }
 
     // A session from before 2FA (or from before the user's role needed it)
     // ends here: the user signs in again with 2FA.
     if (mfaRequiredFor(user.role) && !stored.mfa) {
       await db.delete(refreshTokens).where(eq(refreshTokens.id, stored.id));
-      return res.status(401).json({ error: "Please sign in again with two-step verification.", code: "mfa_required" });
+      return fail(401, { error: "Please sign in again with two-step verification.", code: "mfa_required" });
     }
 
     const accessToken = generateAccessToken(user, stored.mfa);
@@ -317,7 +335,8 @@ router.post("/refresh", async (req: Request, res: Response) => {
     // Clients that store the rotated token send { rotate: true } (the website
     // does). Older clients (e.g. the shop app) keep their current token until
     // they are updated, so they are not logged out.
-    if (req.body?.rotate !== true) {
+    // Cookie mode always rotates.
+    if (req.body?.rotate !== true && !cookieMode) {
       return res.json({ accessToken });
     }
 
@@ -337,6 +356,10 @@ router.post("/refresh", async (req: Request, res: Response) => {
       .where(and(eq(refreshTokens.userId, user.id), lt(refreshTokens.expiresAt, new Date())))
       .catch((cleanupErr: unknown) => console.warn("[auth] refresh token cleanup failed:", cleanupErr));
 
+    if (cookieMode) {
+      setSessionCookies(res, accessToken, newRefreshToken);
+      return res.json({ ok: true });
+    }
     return res.json({ accessToken, refreshToken: newRefreshToken });
   } catch (err) {
     console.error("[auth] refresh error:", err);
@@ -347,8 +370,11 @@ router.post("/refresh", async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────
 // POST /auth/logout
 // ─────────────────────────────────────────────
+// Ends the session named by the body's refresh token or the oriyon_rt cookie,
+// and always clears the website's cookies.
 router.post("/logout", async (req: Request, res: Response) => {
-  const lookup = tokenLookupValues(req.body?.refreshToken);
+  const lookup = tokenLookupValues(req.body?.refreshToken || readRefreshCookie(req));
+  clearSessionCookies(res);
   if (lookup.length > 0) {
     try {
       await db.delete(refreshTokens).where(inArray(refreshTokens.token, lookup));
@@ -471,7 +497,7 @@ router.post("/set-password", async (req: Request, res: Response) => {
       .where(eq(authUsers.id, user.id));
 
     await recordLoginEvent(req, "set_password", true, "ok", user);
-    return res.json({ accessToken, refreshToken, role: user.role });
+    return res.json(sessionResponse(req, res, { accessToken, refreshToken, role: user.role }));
   } catch (err) {
     console.error("[auth] set-password error:", err);
     await recordLoginEvent(req, "set_password", false, "server_error");
