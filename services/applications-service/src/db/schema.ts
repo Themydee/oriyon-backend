@@ -881,3 +881,23 @@ export const referralClicks = pgTable(
     codeCreatedIdx: index("idx_referral_clicks_code_created").on(table.code, table.createdAt),
   })
 );
+
+// Training site changes made on the verification page (migration 0029,
+// routes/verification.ts). Insert-only: one row per change.
+export const applicationSiteChanges = pgTable(
+  "application_site_changes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    applicationId: uuid("application_id").notNull(),
+    oldSiteId: varchar("old_site_id", { length: 100 }),
+    newSiteId: varchar("new_site_id", { length: 100 }).notNull(),
+    changedById: varchar("changed_by_id", { length: 100 }).notNull(),
+    changedByEmail: varchar("changed_by_email", { length: 255 }),
+    changedByRole: varchar("changed_by_role", { length: 50 }).notNull(),
+    note: text("note"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (table) => ({
+    appCreatedIdx: index("idx_application_site_changes_app_created").on(table.applicationId, table.createdAt),
+  })
+);

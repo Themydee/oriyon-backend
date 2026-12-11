@@ -276,6 +276,20 @@ export async function ensureDbColumnsExist() {
       ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS released_by_email VARCHAR(255);
       ALTER TABLE verification_bookings ADD COLUMN IF NOT EXISTS release_reason TEXT;
 
+      -- Training site changes from the verification page (migration 0029). Insert-only.
+      CREATE TABLE IF NOT EXISTS application_site_changes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        application_id UUID NOT NULL,
+        old_site_id VARCHAR(100),
+        new_site_id VARCHAR(100) NOT NULL,
+        changed_by_id VARCHAR(100) NOT NULL,
+        changed_by_email VARCHAR(255),
+        changed_by_role VARCHAR(50) NOT NULL,
+        note TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_application_site_changes_app_created ON application_site_changes (application_id, created_at);
+
       -- EEWYLA Referee Verification System
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS referee_declaration_confirmed BOOLEAN DEFAULT false;
       ALTER TABLE applications ADD COLUMN IF NOT EXISTS referee_declaration_timestamp TIMESTAMP;

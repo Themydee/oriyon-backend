@@ -1,0 +1,7 @@
+{
+  "version": "2026-12-11",
+  "_comment": "Training sites a verifier may set on an application during the call (routes/verification.ts, PUT /verification/applications/:id/training-site). Ids must match the frontend's lib/sitesData.ts and user-service config/practical-sites.json. LAUTECH Iseyin is left out: it is hidden on /apply and has no practical groups. editableStatuses: applications whose site may still be changed; on approval the site is copied to the user's account, so approved applicants are left out. Changing anything here needs a service restart.",
+  "siteIds": ["lautech-ogbomosho", "ui-ibadan", "napri-shika"],
+  "editableStatuses": ["pending", "shortlisted"],
+  "maxNoteLength": 500
+}
