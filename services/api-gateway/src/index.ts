@@ -748,6 +748,19 @@ app.post(
     changeOrigin: true,
   }),
 );
+// Preferred training site agreed on the call (the service checks scope,
+// status, booking lock and the allowed sites, and logs each change).
+app.put(
+  "/api/verification/applications/:id/training-site",
+  authenticate,
+  requireRole("applicant_verifier", "admin"),
+  verificationLimiter,
+  keepPath,
+  createProxyMiddleware({ ...PROXY_DEFAULTS,
+    target: APPLICATIONS_SERVICE_URL,
+    changeOrigin: true,
+  }),
+);
 // Release an applicant from the verifier who has them (admin only).
 app.post(
   "/api/verification/applications/:id/booking/release",

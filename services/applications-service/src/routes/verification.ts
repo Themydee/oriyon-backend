@@ -10,6 +10,7 @@
 // POST /verification/applications/:id/booking     book, or rebook (reason required)
 // POST /verification/applications/:id/booking/cancel
 // POST /verification/applications/:id/booking/release  admin: free the applicant
+// PUT  /verification/applications/:id/training-site    set the applicant's preferred training site
 // GET  /verification/bookings/summary             admin: bookings per verifier
 //
 // Bookings (utils/verificationBooking.ts): once a verifier books an applicant,
@@ -64,6 +65,7 @@ import {
   presentBooking,
   validateBookingBody,
 } from "../utils/verificationBooking";
+import { SITES, siteEditable, validateSiteChange } from "../utils/verificationSites";
 import { sendMissedCallSms } from "../messaging/applicantMessages";
 import { internalHeaders } from "../middleware/internalAuth";
 import {
@@ -228,7 +230,7 @@ function scopeConditions(access: Extract<Access, { ok: true }>): SQL[] {
 async function logAccess(entry: {
   userId: string | null;
   role: string;
-  action: "list" | "view" | "history" | "phone_test" | "booking";
+  action: "list" | "view" | "history" | "phone_test" | "booking" | "site_change";
   applicationId?: string | null;
   filters?: Record<string, unknown> | null;
 }) {
@@ -368,9 +370,15 @@ router.get("/applications/:id", async (req: Request, res: Response) => {
       bookingHistory = access.role === "admin" ? rows : rows.map((h) => verifierHistoryEntry(h, access.userId));
     }
 
+    const siteChanges = (await siteChangesOf(id)).map((c) => presentSiteChange(c, access));
+
     return res.json({
       ...presented,
       bookingHistory,
+      // Preferred training site (PUT …/training-site).
+      siteChoices: SITES.siteIds,
+      siteEditable: siteEditable(row.status),
+      siteChanges,
       devices: parseJsonArray(row.devices),
       biggestChallenge: parseJsonArray(row.biggestChallenge),
       hasAccess: parseJsonArray(row.hasAccess),
@@ -537,6 +545,32 @@ function verifierHistoryEntry(h: any, userId: string | null) {
     previousSlotAt: h.previousSlotAt,
     rebookCategory: h.rebookCategory,
     rebookNote: h.rebookNote,
+  };
+}
+
+// ── Preferred training site ──
+
+// Site changes for one applicant, newest first.
+async function siteChangesOf(id: string): Promise<any[]> {
+  return rowsOf(await db.execute(sql`
+    SELECT id, old_site_id AS "oldSiteId", new_site_id AS "newSiteId", changed_by_id AS "changedById",
+      changed_by_email AS "changedByEmail", changed_by_role AS "changedByRole", note,
+      ${isoUtc(sql`created_at`)} AS "createdAt"
+    FROM application_site_changes
+    WHERE application_id = ${id}
+    ORDER BY created_at DESC
+    LIMIT 20
+  `));
+}
+
+// Admins see who changed the site; verifiers see "You" or a colleague.
+function presentSiteChange(row: any, access: Extract<Access, { ok: true }>) {
+  const { changedById, changedByEmail, changedByRole, ...rest } = row;
+  const mine = !!access.userId && changedById === access.userId;
+  return {
+    ...rest,
+    changedByMe: mine,
+    changedBy: access.role === "admin" ? changedByEmail || changedById || "Unknown" : mine ? "You" : "Another team member",
   };
 }
 
@@ -936,6 +970,95 @@ router.post("/applications/:id/booking/cancel", async (req: Request, res: Respon
   } catch (err: any) {
     console.error("[verification] Booking cancel error:", err?.message || err);
     return res.status(500).json({ error: "The booking could not be cancelled. Please try again." });
+  }
+});
+
+// Set the applicant's preferred training site, as agreed on the call.
+// Body: { siteId, expectedSiteId, note? }. siteId must be in
+// config/verification-sites.json; the application must be in an editable
+// status (pending or shortlisted: on approval the site is copied to the
+// user's account, so later changes would not reach it). expectedSiteId is
+// the site the page showed: if it changed since, 409 code "stale".
+// The update and its application_site_changes row are written together.
+router.put("/applications/:id/training-site", async (req: Request, res: Response) => {
+  const access = await resolveAccess(req, "all");
+  if (!access.ok) return res.status(access.httpStatus).json({ error: access.error });
+  if (!access.userId) return res.status(403).json({ error: "Access denied." });
+
+  const notFound = () => res.status(404).json({ error: "Applicant not found." });
+  const id = req.params.id;
+  if (!UUID.test(id)) return notFound();
+
+  const checked = validateSiteChange(req.body);
+  if (!checked.ok) return res.status(400).json({ error: checked.error });
+  const body = checked.value;
+  const userEmail = (req.headers["x-user-email"] as string | undefined) || null;
+
+  try {
+    if (!(await inScope(access, id))) return notFound();
+
+    const blocked = await bookedByOther(access, id);
+    if (blocked) return lockedResponse(res, blocked);
+
+    try {
+      await logAccess({ userId: access.userId, role: access.role, action: "site_change", applicationId: id });
+    } catch (logErr: any) {
+      console.error("[verification] Access log error:", logErr?.message || logErr);
+      return res.status(500).json({ error: "The training site could not be saved. Please try again." });
+    }
+
+    const outcome = await db.transaction(async (tx) => {
+      const [current] = rowsOf(await tx.execute(sql`
+        SELECT status, training_site_id AS "siteId"
+        FROM applications
+        WHERE id = ${id} AND is_deleted = false
+        FOR UPDATE
+      `));
+      if (!current) return { result: "not_found" as const };
+      if (!siteEditable(current.status)) return { result: "not_editable" as const, status: current.status as string };
+      const currentSite: string | null = current.siteId || null;
+      if (currentSite !== body.expectedSiteId) return { result: "stale" as const, siteId: currentSite };
+      if (currentSite === body.siteId) return { result: "unchanged" as const, siteId: currentSite };
+
+      await tx.execute(sql`
+        UPDATE applications SET training_site_id = ${body.siteId}, updated_at = now()
+        WHERE id = ${id}
+      `);
+      await tx.execute(sql`
+        INSERT INTO application_site_changes (
+          application_id, old_site_id, new_site_id, changed_by_id, changed_by_email, changed_by_role, note
+        ) VALUES (
+          ${id}, ${currentSite}, ${body.siteId}, ${access.userId}, ${userEmail}, ${access.role}, ${body.note}
+        )
+      `);
+      return { result: "changed" as const, siteId: body.siteId };
+    });
+
+    if (outcome.result === "not_found") return notFound();
+    if (outcome.result === "not_editable") {
+      return res.status(409).json({
+        error: "This applicant's site can't be changed here any more. Ask an admin.",
+        code: "site_not_editable",
+        status: outcome.status,
+      });
+    }
+    if (outcome.result === "stale") {
+      return res.status(409).json({
+        error: "Someone changed this applicant's training site a moment ago. The page will show the new site.",
+        code: "stale",
+        trainingSiteId: outcome.siteId,
+      });
+    }
+
+    const siteChanges = (await siteChangesOf(id)).map((c) => presentSiteChange(c, access));
+    return res.json({
+      trainingSiteId: outcome.siteId,
+      changed: outcome.result === "changed",
+      siteChanges,
+    });
+  } catch (err: any) {
+    console.error("[verification] Training site error:", err?.message || err);
+    return res.status(500).json({ error: "The training site could not be saved. Please try again." });
   }
 });
 

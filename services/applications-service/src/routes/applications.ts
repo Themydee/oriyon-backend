@@ -24,7 +24,7 @@ import { referralStats, publicCommission } from "../utils/referralStats";
 import { evaluateShortlist, parseJsonArray } from "../utils/shortlistRules";
 import { buildApplicationFilters, withStatus, ogbomosoSql } from "../utils/applicationFilters";
 import { actorFrom, logStatusChanges, logStatusChangesSafely } from "../utils/statusLog";
-import { applicationStatusLog } from "../db/schema";
+import { applicationSiteChanges, applicationStatusLog } from "../db/schema";
 import {
   sendStatusSms,
   logQueuedEmails,
@@ -974,7 +974,29 @@ router.get("/:id", async (req: Request, res: Response) => {
       console.error("[GET /applications/:id] status history error:", historyErr);
     }
 
-    return res.json({ ...parseArrayFields(application), statusHistory });
+    // Training site changes made on the verification page (migration 0029). Newest first.
+    let siteChanges: unknown[] = [];
+    try {
+      siteChanges = await db
+        .select({
+          id: applicationSiteChanges.id,
+          oldSiteId: applicationSiteChanges.oldSiteId,
+          newSiteId: applicationSiteChanges.newSiteId,
+          changedById: applicationSiteChanges.changedById,
+          changedByEmail: applicationSiteChanges.changedByEmail,
+          changedByRole: applicationSiteChanges.changedByRole,
+          note: applicationSiteChanges.note,
+          createdAt: applicationSiteChanges.createdAt,
+        })
+        .from(applicationSiteChanges)
+        .where(eq(applicationSiteChanges.applicationId, application.id))
+        .orderBy(desc(applicationSiteChanges.createdAt))
+        .limit(50);
+    } catch (siteErr) {
+      console.error("[GET /applications/:id] site changes error:", siteErr);
+    }
+
+    return res.json({ ...parseArrayFields(application), statusHistory, siteChanges });
   } catch (err) {
     console.error("[GET /applications/:id] error, running fallback:", err);
     try {

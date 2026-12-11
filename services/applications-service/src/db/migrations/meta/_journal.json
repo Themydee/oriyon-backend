@@ -204,6 +204,13 @@
       "when": 1796083920000,
       "tag": "0028_booking_rebook_release",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796083980000,
+      "tag": "0029_application_site_changes",
+      "breakpoints": true
     }
   ]
 }
